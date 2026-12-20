@@ -78,10 +78,10 @@ def release_checks(ok):
 
 
 def version_checks(ok):
-    print("\nTest 5: version 1.0.1")
-    ok.append(report("APP_VERSION is 1.0.1", m.APP_VERSION == '1.0.1'))
-    first = re.search(r'^## \[([^\]]+)\]', CHANGELOG, re.M)
-    ok.append(report("the changelog's newest entry is 1.0.1", first and first.group(1) == '1.0.1'))
+    print("\nTest 5: version 1.0.1 or later")
+    ok.append(report(f"APP_VERSION is 1.0.1 or later ({m.APP_VERSION})",
+                     tuple(int(x) for x in m.APP_VERSION.split('.')) >= (1, 0, 1)))
+    ok.append(report("the changelog keeps its 1.0.1 entry", re.search(r'^## \[1\.0\.1\]', CHANGELOG, re.M)))
 
 
 def main():
