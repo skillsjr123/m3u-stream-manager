@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem privately
+    url: https://github.com/skillsjr123/m3u-stream-manager/security/advisories/new
+    about: Please report vulnerabilities here, not in a public issue.
