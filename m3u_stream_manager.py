@@ -2583,6 +2583,11 @@ SETTINGS = (
             'Addresses of your reverse proxy, for example 172.17.0.1 or 172.18.0.0/16. Only these may say which '
             'address a visitor really came from and whether they used HTTPS. Leave blank without a reverse proxy.',
             'cidrs', default=''),
+    Setting('security', 'frame_from', 'security', 'Show inside other pages',
+            'Pages allowed to show the dashboard inside them, such as Organizr at http://192.168.1.10:8080. Up '
+            'to 5, separated by commas; list every address you open that page by. Sign-in works there only on '
+            'the same address or domain as the dashboard. Leave blank to keep it out of every other page.',
+            'origins', default=''),
     Setting('security', 'confirm_admin', 'security', 'Ask again before admin changes',
             'Ask for your password again, and your two-step code if you use it, before adding or promoting an '
             'admin, changing someone\'s role, turning an account off, removing an admin, or changing anything '
@@ -2625,7 +2630,7 @@ SETTINGS = (
 _SETTINGS_BY_KEY = {s.key: s for s in SETTINGS}
 
 # Release version. Bump it with every image you publish and add a CHANGELOG.md entry.
-APP_VERSION = '1.0.1'
+APP_VERSION = '1.1.0'
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -2740,6 +2745,14 @@ def coerce_setting(s: Setting, raw):
         if len(nets) > 20:
             raise ValueError('20 addresses at most')
         return ', '.join(str(n) if n.num_addresses > 1 else str(n.network_address) for n in nets)
+    if s.kind == 'origins':
+        if len(value) > 1000:
+            raise ValueError('1000 characters at most')
+        try:
+            return ', '.join(parse_frame_origins(value))
+        except ValueError as e:
+            raise ValueError(str(e) if 'address' in str(e) or 'port' in str(e) else
+                             'Use addresses such as http://192.168.1.10:8080, separated by commas')
     if s.key == 'security.public_url':
         if not value:
             return ''
@@ -4173,6 +4186,38 @@ def parse_cidrs(value: str) -> List[ipaddress._BaseNetwork]:
     return nets
 
 
+_FRAME_ORIGIN_RE = re.compile(r'(?i)(https?)://(\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?'
+                              r'(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)(?::(\d{1,5}))?/?')
+FRAME_ORIGINS_MAX = 5
+
+
+def parse_frame_origins(value: str) -> List[str]:
+    """
+    Pages allowed to show the dashboard inside themselves (security.frame_from),
+    as scheme://host[:port]. Each one goes into the Content-Security-Policy
+    header, so anything but a plain address is refused: no paths, wildcards,
+    quotes, semicolons or keywords.
+    """
+    out: List[str] = []
+    for part in re.split(r'[\s,]+', value or ''):
+        if not part:
+            continue
+        mt = _FRAME_ORIGIN_RE.fullmatch(part)
+        if not mt:
+            raise ValueError(f'{part!r} is not an address such as http://192.168.1.10:8080')
+        scheme, host, port = mt.group(1).lower(), mt.group(2).lower(), mt.group(3)
+        if host.startswith('['):
+            ipaddress.IPv6Address(host[1:-1])      # ValueError if it is not one
+        if port is not None and not 0 < int(port) <= 65535:
+            raise ValueError(f'{part!r} has a port outside 1 to 65535')
+        origin = f'{scheme}://{host}' + (f':{int(port)}' if port else '')
+        if origin not in out:
+            out.append(origin)
+    if len(out) > FRAME_ORIGINS_MAX:
+        raise ValueError(f'{FRAME_ORIGINS_MAX} addresses at most')
+    return out
+
+
 class AuthStore:
     """auth.json: users, sessions and the media server key."""
 
@@ -4365,7 +4410,7 @@ class LoginThrottle:
 
 SECURITY_DEFAULTS = {'login': 1, 'require_2fa': 0, 'host_reset': 1, 'stream_key': 0, 'public_mode': 0,
                      'confirm_admin': 0, 'seg_expire': 0, 'seg_minutes': 60,
-                     'public_url': '', 'trusted_proxies': ''}
+                     'public_url': '', 'trusted_proxies': '', 'frame_from': ''}
 
 
 class AuthMixin:
@@ -4416,6 +4461,13 @@ class AuthMixin:
         except ValueError:
             logger.error("[AUTH] [security] trusted_proxies is not a list of addresses - ignoring it")
             self._trusted_nets = []
+        self.sec_frame_from = c.get('security', 'frame_from', fallback='').strip()
+        try:
+            self._frame_origins = parse_frame_origins(self.sec_frame_from)
+        except ValueError as e:
+            logger.error(f"[AUTH] [security] frame_from: {log_safe(str(e))} - ignoring it, so the dashboard "
+                         f"is not shown inside other pages")
+            self._frame_origins = []
         self.auth = AuthStore(self.AUTH_FILE)
         self.login_throttle = LoginThrottle()
         self.reset_throttle = LoginThrottle()     # how often reset codes may be asked for
@@ -4824,6 +4876,8 @@ class AuthMixin:
         setattr(self, f'sec_{option}', value)
         if option == 'trusted_proxies':
             self._trusted_nets = parse_cidrs(value)
+        if option == 'frame_from':
+            self._frame_origins = parse_frame_origins(value)
         if option in ('login', 'public_mode') and self.login_required:
             self._ensure_setup_code()
 
@@ -4973,13 +5027,21 @@ class AuthMixin:
                      "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
                      "form-action 'self'; frame-ancestors 'none'")
 
+    def _frame_csp(self, csp: str) -> str:
+        """Name the pages from Show inside other pages, if any, in place of frame-ancestors 'none'."""
+        origins = getattr(self, '_frame_origins', None)
+        if not origins:
+            return csp
+        return csp.replace("frame-ancestors 'none'", "frame-ancestors 'self' " + ' '.join(origins))
+
     async def _security_headers(self, request: web.Request, response: web.StreamResponse):
         h = response.headers
         h.setdefault('X-Content-Type-Options', 'nosniff')
         h.setdefault('Referrer-Policy', 'no-referrer')
         if request.path == '/':
-            h.setdefault('Content-Security-Policy', self.DASHBOARD_CSP)
-            h.setdefault('X-Frame-Options', 'DENY')
+            h.setdefault('Content-Security-Policy', self._frame_csp(self.DASHBOARD_CSP))
+            if not getattr(self, '_frame_origins', None):
+                h.setdefault('X-Frame-Options', 'DENY')
         if request.path == '/' or request.path in ('/status', '/playlist.m3u', '/logs') \
                 or request.path.startswith('/api/'):
             h.setdefault('Cache-Control', 'no-store')
@@ -10235,7 +10297,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         except FileNotFoundError:      # missing, or swapped out during an update
             return web.Response(text="Dashboard not found", status=404)
         return web.Response(body=body, content_type='text/html', charset='utf-8',
-                            headers={'Content-Security-Policy': csp})
+                            headers={'Content-Security-Policy': self._frame_csp(csp)})
 
     def _dashboard_with_csp(self, path: Path) -> Tuple[bytes, str]:
         """The page and its policy, worked out again only when the file changes."""
@@ -12071,7 +12133,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                 shown = f'<account playlist, {"URL" if re.match(r"(?i)https?://", cur or "") else "file"}>'
             else:
                 shown = str(cur)
-            is_changed = (s.kind not in ('secret', 'source', 'url', 'text', 'cidrs', 'line', 'email')
+            is_changed = (s.kind not in ('secret', 'source', 'url', 'text', 'cidrs', 'origins', 'line', 'email')
                           and s.default is not None
                           and (bool(cur) != bool(s.default) if s.kind == 'bool' else str(cur) != str(s.default)))
             changed += is_changed

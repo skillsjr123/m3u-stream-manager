@@ -15,6 +15,18 @@ see exactly what an update patches before you pull it.
 - The version you are running is shown at the foot of the dashboard (What's new),
   and in the first lines of the log.
 
+## [1.1.0] - 2026-12-20
+
+One new setting. Nothing changes in how streams are served, and nothing changes
+until you fill it in.
+
+### Added
+- Settings, Sign-in and access, Show inside other pages: name the pages allowed
+  to show the dashboard inside themselves, such as Organizr, up to 5. Every other
+  page is still refused. Blank, the default, keeps the dashboard out of all
+  other pages as before. Sign-in works inside the page only when it uses the
+  same address or domain as the dashboard.
+
 ## [1.0.1] - 2026-12-20
 
 Small follow-up to the first release. Nothing changes in how streams are served.
