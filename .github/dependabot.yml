@@ -1,0 +1,17 @@
+# Opens a pull request when something this image depends on has a new version,
+# and straight away for published security advisories.
+version: 2
+updates:
+  - package-ecosystem: pip          # aiohttp and its dependencies (requirements.txt)
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker       # the python:3.12-slim-trixie digest in the Dockerfile
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

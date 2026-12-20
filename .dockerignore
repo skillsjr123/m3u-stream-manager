@@ -1,0 +1,14 @@
+# Only these go into the image. Everything else (tests, prev_* rollbacks,
+# config.ini, logs, auth files) stays out of the build.
+*
+!m3u_stream_manager.py
+!dashboard.html
+!CHANGELOG.md
+!THIRD-PARTY-NOTICES.md
+!licenses
+!licenses/**
+!requirements.txt
+!docker/entrypoint.sh
+!docker/config.ini
+!videos
+!videos/**

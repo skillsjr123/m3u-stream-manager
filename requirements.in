@@ -1,0 +1,2 @@
+# Direct dependencies. Pin the exact version; requirements.txt is generated from this.
+aiohttp==3.14.5

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="M3U Stream Manager">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16244d"/>
+      <stop offset="1" stop-color="#0b1330"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M92 256H216"/>
+    <path d="M216 256C282 256 286 148 352 148H388"/>
+    <path d="M216 256H388"/>
+    <path d="M216 256C282 256 286 364 352 364H388"/>
+    <path d="M364 120L400 148L364 176"/>
+    <path d="M364 228L400 256L364 284"/>
+    <path d="M364 336L400 364L364 392"/>
+  </g>
+</svg>

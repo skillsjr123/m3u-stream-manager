@@ -1,0 +1,27 @@
+# M3U Stream Manager (paths are Unraid's; change them for other hosts)
+#
+# Bridge networking with a same-number port mapping. The port must match
+# [server] port in config.ini (8082) on BOTH sides of the mapping: the proxy
+# builds its own redirect URLs (placeholder, streams) from that port, so a
+# remapped host port would send clients to the wrong place.
+
+services:
+  m3u-stream-manager:
+    image: skillsjr123/m3u-stream-manager:latest
+    # To build from this repository instead, replace the line above with:
+    #   build:
+    #     context: ..
+    container_name: m3u-stream-manager
+    ports:
+      - "8082:8082"
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      # The app runs as this user and group (Unraid: 99 = nobody, 100 = users).
+      - PUID=99
+      - PGID=100
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /mnt/user/appdata/m3u-stream-manager:/data
+      - /mnt/user/media/m3u:/m3u:ro          # your M3U files, one per account
