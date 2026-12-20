@@ -2625,7 +2625,7 @@ SETTINGS = (
 _SETTINGS_BY_KEY = {s.key: s for s in SETTINGS}
 
 # Release version. Bump it with every image you publish and add a CHANGELOG.md entry.
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')

@@ -22,7 +22,7 @@
             } catch (e) { /* no storage: the default theme */ }
         })();
     </script>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237c8cff'/%3E%3Cpath d='M8 21.5a10 10 0 0 1 0-11M11.5 18a5 5 0 0 1 0-4M24 10.5a10 10 0 0 1 0 11M20.5 14a5 5 0 0 1 0 4' stroke='%23fff' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='16' r='2.2' fill='%23fff'/%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%2316244d'/%3E%3Cstop offset='1' stop-color='%230b1330'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='112' fill='url(%23bg)'/%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='30' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M92 256H216'/%3E%3Cpath d='M216 256C282 256 286 148 352 148H388'/%3E%3Cpath d='M216 256H388'/%3E%3Cpath d='M216 256C282 256 286 364 352 364H388'/%3E%3Cpath d='M364 120L400 148L364 176'/%3E%3Cpath d='M364 228L400 256L364 284'/%3E%3Cpath d='M364 336L400 364L364 392'/%3E%3C/g%3E%3C/svg%3E">
     <style>
         /* Host Grotesk. Copyright 2023 The Host Grotesk Project Authors (https://github.com/Element-Type/HostGrotesk).
            Licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org). Latin subset, variable
@@ -2295,6 +2295,20 @@
         .ts-fold[open] > summary { color: var(--text); }
         .ts-fold > .ts-desc { margin-top: 8px; }
 
+        /* A link that leaves the dashboard (the GitHub issues page). */
+        .ext-link {
+            color: var(--accent);
+            font-weight: 600;
+            text-decoration: underline;
+            text-decoration-thickness: 1px;
+            text-underline-offset: 3px;
+            white-space: nowrap;
+            border-radius: 3px;
+        }
+        .ext-link .icon { width: 12px; height: 12px; margin-left: 3px; vertical-align: -1px; }
+        .ext-link:hover { text-decoration-thickness: 2px; }
+        .ext-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; text-decoration: none; }
+
         /* Channel history: the last 7 days per channel, worst first. */
         .ts-hist { display: grid; gap: 2px; }
         .ts-hist-row {
@@ -2899,6 +2913,8 @@
 <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
         <defs>
+            <symbol id="i-brand" viewBox="0 0 24 24"><path d="M2 12h7M9 12c4 0 4-7 8-7h3M9 12h11M9 12c4 0 4 7 8 7h3M18.5 3l2.5 2-2.5 2M18.5 10l2.5 2-2.5 2M18.5 17l2.5 2-2.5 2"/></symbol>
+            <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
             <symbol id="i-broadcast" viewBox="0 0 24 24"><path d="M4.9 19.1a10 10 0 0 1 0-14.2M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M19.1 4.9a10 10 0 0 1 0 14.2"/><circle cx="12" cy="12" r="2"/></symbol>
             <symbol id="i-logs" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></symbol>
             <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
@@ -2938,7 +2954,7 @@
 
     <div class="auth-screen" id="auth-screen" aria-hidden="true">
         <main class="auth-card" aria-labelledby="auth-title">
-            <div class="auth-brand"><div class="brand-mark"><svg class="icon"><use href="#i-broadcast"/></svg></div>M3U Stream Manager</div>
+            <div class="auth-brand"><div class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-brand"/></svg></div>M3U Stream Manager</div>
             <div id="auth-card-body"></div>
         </main>
     </div>
@@ -2946,7 +2962,7 @@
     <header class="topbar">
             <div class="topbar-inner">
                 <div class="brand">
-                    <div class="brand-mark"><svg class="icon"><use href="#i-broadcast"/></svg></div>
+                    <div class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-brand"/></svg></div>
                     <div>
                         <h1 class="brand-title">M3U Stream Manager</h1>
                         <div class="brand-sub" id="mode-text">Connecting…</div>
@@ -3263,8 +3279,8 @@
                     </details>
                     <details class="ts-step ts-export ts-fold admin-only" id="ts-export">
                         <summary class="ts-step-title" id="ts-step2"><svg class="icon sm ts-caret" aria-hidden="true"><use href="#i-chev-down"/></svg>Build an export</summary>
-                        <div class="ts-desc">Collects the logs around one moment into a zip you can attach to a GitHub issue.
-                            You see every file before you download it.</div>
+                        <div class="ts-desc">Collects the logs around one moment into a zip you can attach to a
+                            <a class="ext-link" href="https://github.com/skillsjr123/m3u-stream-manager/issues/new/choose" target="_blank" rel="noopener noreferrer">new GitHub issue<svg class="icon sm" aria-hidden="true"><use href="#i-external"/></svg><span class="sr-only"> (opens in a new tab)</span></a>. You see every file before you download it.</div>
                         <div class="ts-form">
                             <div class="ts-label">Around</div>
                             <select class="select" id="ts-center" aria-label="Around which moment" style="width: 100%">
@@ -3759,7 +3775,8 @@
                                 a media server set up, it adds that server's log lines and transcode logs for the same time, plus a
                                 playback timeline: for each player, minute by minute, how much video it asked for. A player that stops
                                 asking while the stream is still running is the clearest sign of a freeze.</li>
-                            <li><strong>Read the preview, then attach it.</strong> Download the zip and attach it to a GitHub issue.</li>
+                            <li><strong>Read the preview, then attach it.</strong> Download the zip and attach it to a
+                                <a class="ext-link" href="https://github.com/skillsjr123/m3u-stream-manager/issues/new/choose" target="_blank" rel="noopener noreferrer">new GitHub issue<svg class="icon sm" aria-hidden="true"><use href="#i-external"/></svg><span class="sr-only"> (opens in a new tab)</span></a>.</li>
                         </ol>
                         <p>A mark only helps while the logs still reach that far. This proxy keeps its log files until they rotate
                             out, and the media server keeps its own logs for a few days.</p>
