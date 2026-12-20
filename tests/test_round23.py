@@ -72,6 +72,9 @@ def release_checks(ok):
     tags_if = re.search(r'- name: Tags\s+id: meta\s+if: ([^\n]+)', RELEASE)
     ok.append(report("the Tags step runs only on a version tag (no empty-tag warnings on PRs)",
                      tags_if and "startsWith(github.ref, 'refs/tags/v')" in tags_if.group(1)))
+    fail_line = re.search(r'echo "FAIL  \$t";([^\n]*)', RELEASE)
+    ok.append(report("a failing suite's log shows every failed check, not only its last lines",
+                     fail_line and re.search(r"grep [^;]*\[FAIL\][^;]*\$t\.out", fail_line.group(1))))
 
 
 def version_checks(ok):
