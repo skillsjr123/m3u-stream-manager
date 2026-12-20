@@ -69,6 +69,9 @@ def release_checks(ok):
         found = re.findall(re.escape(name) + r'@[0-9a-f]{40}\s*#\s*v(\d+)\.', RELEASE)
         ok.append(report(f"{name} v{major} ({', '.join('v' + x for x in found) or 'missing'})",
                          found and all(int(x) == major for x in found)))
+    tags_if = re.search(r'- name: Tags\s+id: meta\s+if: ([^\n]+)', RELEASE)
+    ok.append(report("the Tags step runs only on a version tag (no empty-tag warnings on PRs)",
+                     tags_if and "startsWith(github.ref, 'refs/tags/v')" in tags_if.group(1)))
 
 
 def version_checks(ok):
