@@ -57,7 +57,7 @@ jobs:
             python "$t" > "$t.out" 2>&1 && code=0 || code=$?
             score=$(grep -Eo '[0-9]+/[0-9]+ (checks )?passed' "$t.out" | tail -1 | cut -d' ' -f1 || true)
             if [ "$code" = 0 ] && [ -n "$score" ] && [ "${score%/*}" = "${score#*/}" ]; then echo "ok    $t $score"; else
-              case " $KNOWN_FAILING " in *" $t "*) echo "known $t";; *) echo "FAIL  $t"; tail -20 "$t.out"; bad="$bad $t";; esac
+              case " $KNOWN_FAILING " in *" $t "*) echo "known $t";; *) echo "FAIL  $t"; grep -F '[FAIL]' "$t.out" || true; echo "--- last lines"; tail -20 "$t.out"; bad="$bad $t";; esac
             fi
           done
           [ -z "$bad" ] || { echo "Failed:$bad"; exit 1; }
