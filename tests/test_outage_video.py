@@ -170,7 +170,11 @@ async def main():
     report("continuity counters run on across the loop point",
            all(firstcc[pid] == (lastcc[pid] + 1) % 16 for pid in firstcc if pid in lastcc))
     report("the same segment number always gives the same bytes", v.segment(n + 2) == v.segment(n + 2))
-    pl = v.playlist(lambda k: f'/x/{k}.ts', now=v.anchor + 100)
+    real_anchor = v.anchor
+    v.anchor = 28.015   # a clock reading where anchor + 100 - anchor rounds to just under 100
+    # 101 s is inside segment 25 (100 to 104 s), not on its edge, so float rounding cannot move it.
+    pl = v.playlist(lambda k: f'/x/{k}.ts', now=v.anchor + 101)
+    v.anchor = real_anchor
     report("the playlist is live (no ENDLIST) and follows the clock",
            '#EXT-X-ENDLIST' not in pl and '#EXT-X-MEDIA-SEQUENCE:22' in pl and '/x/25.ts' in pl)
     try:
