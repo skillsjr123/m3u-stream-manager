@@ -2637,6 +2637,9 @@
             #down-panel .panel-note { order: 3; flex-basis: 100%; margin-left: 0; }
             /* A link inside a page's one-line description keeps that line's height. */
             .sgroup-desc .linkbtn { min-height: 0; }
+            /* So does a link in the Guide's running text; a 44px touch area sits around it. */
+            .gsec p .linkbtn, .gsec li .linkbtn { min-height: 0; position: relative; }
+            .gsec p .linkbtn::after, .gsec li .linkbtn::after { content: ''; position: absolute; inset: -12px -4px; }
             .toggle { min-height: 44px; }
             .cselect-opt { min-height: 44px; }
             .field-clear { right: 0; width: 44px; height: 44px; }
@@ -4125,6 +4128,12 @@
                         </ol>
                         <p>Never forward this container's port straight to the internet: without HTTPS, passwords and the key cross the
                             internet unencrypted.</p>
+                        <div class="ssub">Inside another page</div>
+                        <p>To show the dashboard inside a home page such as Organizr, enter that page's address under
+                            Show inside other pages in <button class="linkbtn" type="button" data-settings="security">Sign-in and access</button>,
+                            for example <code>http://192.168.1.10:8080</code>, and set its tab to open inside the page. List every
+                            address you open that page by. Sign-in works there when the page is on the same address or domain as the
+                            dashboard. Every other site still cannot show it.</p>
                         <div class="ssub">What is kept</div>
                         <ul>
                             <li>Users live in <code>auth.json</code> in the data folder, readable only by the app. Passwords, sign-ins and
@@ -8837,7 +8846,7 @@ void main() {
                 const ph = f.is_set ? (f.placeholder ? `${f.placeholder} (saved)` : 'Saved. Type to replace.') : 'Not set';
                 return `<input class="sinput mono${invalid}" type="password" autocomplete="new-password" spellcheck="false" data-key="${key}" value="${esc(settingsState.edits[f.key] || '')}" placeholder="${esc(ph)}" aria-label="${esc(f.label)}">`;
             }
-            const mono = f.kind === 'url' || f.kind === 'source' || f.kind === 'line' || f.kind === 'email' ? ' mono' : '';
+            const mono = f.kind === 'url' || f.kind === 'origins' || f.kind === 'source' || f.kind === 'line' || f.kind === 'email' ? ' mono' : '';
             const ph = f.kind === 'text' && f.row ? f.row : f.kind === 'email' ? (f.key === 'notify.email_to' ? 'Not set' : 'Same as the username') : '';
             return `<input class="sinput${mono}${invalid}" type="text"${f.kind === 'email' ? ' inputmode="email"' : ''} spellcheck="false" maxlength="${f.kind === 'text' ? 40 : f.kind === 'line' || f.kind === 'email' ? 254 : 1000}"
                         data-key="${key}" value="${esc(v)}" placeholder="${esc(ph)}" aria-label="${esc((f.row ? f.row + ' ' : '') + f.label)}"${f.kind === 'source' || f.kind === 'url' ? ` data-tail title="${esc(v)}"` : ''}>`;
