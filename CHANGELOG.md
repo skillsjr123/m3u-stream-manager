@@ -15,6 +15,22 @@ see exactly what an update patches before you pull it.
 - The version you are running is shown at the foot of the dashboard (What's new),
   and in the first lines of the log.
 
+## [1.0.1] - 2026-12-20
+
+Small follow-up to the first release. Nothing changes in how streams are served.
+
+### Added
+- Troubleshoot, Build an export: a link to open a new GitHub issue, where the
+  export zip goes. The Guide's "When things go wrong" steps link there too.
+
+### Changed
+- The dashboard's tab icon and the mark beside its name are now the app icon
+  (a line splitting into three arrows), the same one shown in Unraid and on
+  Docker Hub.
+- The release workflow's GitHub Actions are on their current major versions
+  (checkout 7, setup-python 7, the Docker actions 4, 6 and 7, Docker Hub
+  description 5), all pinned to a commit.
+
 ## [1.0.0] - 2026-12-20
 
 First public release.

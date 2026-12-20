@@ -1,0 +1,38 @@
+name: Something isn't working
+description: A stream that freezes, fails over badly, or a dashboard problem.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The quickest way to a fix is a troubleshooting export:
+        in the dashboard, open Troubleshoot, mark the problem, then Build an export
+        and attach the zip below. Logins, passwords, keys, internet addresses and
+        names are replaced before you download it, but read through it first.
+
+        Security problems: please don't open an issue. Use "Report a vulnerability"
+        on the Security tab instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown at the foot of the dashboard (What's new), for example 1.0.1.
+    validations:
+      required: true
+  - type: input
+    id: media-server
+    attributes:
+      label: Media server and player
+      description: For example Emby 4.9 on a Roku, or Jellyfin in a browser.
+  - type: textarea
+    id: export
+    attributes:
+      label: Troubleshooting export
+      description: Drag the export zip here, or say why you can't attach one.
