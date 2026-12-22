@@ -15,6 +15,60 @@ see exactly what an update patches before you pull it.
 - The version you are running is shown at the foot of the dashboard (What's new),
   and in the first lines of the log.
 
+## [1.1.1] - 2026-12-22
+
+Fixes from a full review of the app. No new settings, and nothing to change
+when you update.
+
+### Security
+- Low: a password reset code asked for earlier stops working when the password
+  is changed, by you or by an admin.
+- Low: behind a reverse proxy that adds its own X-Forwarded-For line, a visitor
+  could get around the per-address sign-in lockout and choose the address shown
+  in the log.
+- Low: wrong two-step codes now count toward the lockout when turning two-step
+  sign-in off. Turning it on signs you out everywhere else.
+- Low: a sign-in under way while the password is being changed no longer gets
+  in with the old one.
+- Low: Ask again before admin changes also covers the media server's address and
+  key. Passwords and the tuner link no longer stay in the page after use.
+- The troubleshooting export hides more: public addresses at the end of a
+  sentence or with a port, provider hosts with unusual endings, servers called
+  emby.something, names of people since removed, library file names and titles,
+  and logins in encoded or unusual links. If you posted an export made with an
+  earlier version, look through it for these.
+
+### Fixed
+- Streams were cut off after about 4 minutes when Emby could not be asked who is
+  watching: no media server connected, a wrong key, or Emby not answering for a
+  while. This also affected Jellyfin, Plex and Channels DVR.
+- Two channels switching accounts at the same moment could end up on one account
+  and stay there.
+- A second request for a channel that was still starting showed both viewers the
+  Channel down video.
+- Checks on down channels no longer use an account someone is watching on.
+- A playlist address that does not answer no longer stops channels whose links
+  are already known. One odd character in a playlist no longer drops all of it.
+- A damaged auth.json (after a power cut, for example) no longer resets sign-in:
+  a second copy is kept and used, and the damaged file is saved beside it.
+- The export no longer refuses to build when a server or device has an everyday
+  name such as Emby.
+- Times on the dashboard, and the log lines around a moment, are right when the
+  browser and the server are in different time zones.
+- People: a refused change says why, and the two-step rule always shows what is
+  in force. Settings typed while a save is running are kept. Sign out says when
+  it did not work. Find it in the log and Test a channel recover after a failed
+  refresh. Viewers see a provider outage.
+- Applying a suggested phrase for an empty or formatted provider page works, and
+  the history of provider answers no longer grows without end.
+- Stopping the container saves the history first, even with downloads running,
+  and no longer hangs while a channel is starting.
+- A config.ini with no [sources], or a [failover] value that is not a whole
+  number, no longer stops the app from starting.
+
+### Changed
+- The dashboard page is sent compressed: about a quarter of the size.
+
 ## [1.1.0] - 2026-12-20
 
 One new setting. Nothing changes in how streams are served, and nothing changes

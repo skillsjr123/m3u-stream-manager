@@ -151,9 +151,9 @@ def dashboard_checks(ok):
 
 def version_checks(ok):
     print("\nTest 5: version 1.1.0")
-    ok.append(report("APP_VERSION is 1.1.0", m.APP_VERSION == '1.1.0'))
+    ok.append(report("APP_VERSION is 1.1.0 or later", tuple(map(int, m.APP_VERSION.split('.'))) >= (1, 1, 0)))
     first = re.search(r'^## \[([^\]]+)\]', CHANGELOG, re.M)
-    ok.append(report("the changelog's newest entry is 1.1.0", first and first.group(1) == '1.1.0'))
+    ok.append(report("the changelog's newest entry is this version", first and first.group(1) == m.APP_VERSION))
     ok.append(report("and it mentions Show inside other pages", 'Show inside other pages' in CHANGELOG.split('## [1.0.1]')[0]))
 
 

@@ -288,6 +288,7 @@ async def main():
     report("segments go straight to the provider", all(l.startswith('http://edge.example/') for l in seg_urls(b4)))
     m.FailoverTuning.smooth_timestamps = 1
 
+    await p.stop_background()
     print(f"\n{sum(results)}/{len(results)} passed")
 
 

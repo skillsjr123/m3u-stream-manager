@@ -190,8 +190,8 @@ async def main():
     for rx, sub in red:
         line = rx.sub(sub, line)
     report("the log viewer hides user:password@ in URLs", 'hunter2' not in line and 'bob' not in line)
-    report("the M3U fetch error masks credentials before logging",
-           'mask_credentials(url) or url' in open(m.__file__, encoding='utf-8').read())
+    report("the M3U fetch error logs the host only",
+           'fetching M3U from {source_log_label(url)}' in open(m.__file__, encoding='utf-8').read())
 
     await c3.session.close()
     await c2.session.close()

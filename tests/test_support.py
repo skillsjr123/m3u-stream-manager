@@ -167,10 +167,10 @@ async def main():
     ok.append(report(f"note cleaned and capped ({len(note)} chars)", r.status == 200 and '\n' not in note
                      and note.startswith('FOX 2 froze on the bedroom TV') and len(note) == 200))
     mark_time = body['report']['time']
-    ok.append(report("mark is 10 minutes back", abs((datetime.fromisoformat(mark_time) - (now - timedelta(minutes=10)))
+    ok.append(report("mark is 10 minutes back", abs((datetime.fromisoformat(mark_time).replace(tzinfo=None) - (now - timedelta(minutes=10)))
                                                      .total_seconds()) < 5))
     ok.append(report("mark saved to problem_reports.json",
-                     json.load(open('problem_reports.json'))[-1]['time'][:19] == mark_time))   # saved with its UTC offset since the DST fix
+                     json.load(open('problem_reports.json'))[-1]['time'][:19] == mark_time[:19]))   # saved with its UTC offset since the DST fix
     listed = json.loads((await p.handle_reports_get(Req())).text)
     ok.append(report("mark listed, newest first", listed['reports'][0]['time'] == mark_time and listed['emby']))
 
@@ -241,6 +241,7 @@ async def main():
 
         print("\nE2: a private value surviving redaction stops the export")
         real = m.Redactor.text
+        real_known, m.Redactor.known = m.Redactor.known, lambda self, s: s
         m.Redactor.text = lambda self, s: s
         try:
             before = len(p._exports)
@@ -250,7 +251,7 @@ async def main():
             ok.append(report("message names the kind, not the value", API_KEY not in msg and 'BenJamin' not in msg))
             ok.append(report("nothing stored for download", len(p._exports) == before))
         finally:
-            m.Redactor.text = real
+            m.Redactor.text, m.Redactor.known = real, real_known
     finally:
         await runner.cleanup()
 

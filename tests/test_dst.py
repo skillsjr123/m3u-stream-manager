@@ -442,11 +442,11 @@ async def saved_files():
     p = make_proxy()
     payload = p._reports_payload()
     times = [r['time'] for r in payload['reports']]
-    report(f"old marks are listed as before ({times})", times == ['2027-11-06T20:00:00'])
+    report(f"old marks are listed as before ({times})", times == ['2027-11-06T20:00:00-04:00'])
     r = await p.handle_report_post(Req({'minutes_ago': 0, 'note': 'froze in the repeated hour'}))
     data = json.loads(r.text)
     report(f"a new mark is answered in local wall time ({data.get('report', {}).get('time')})",
-           data.get('report', {}).get('time') == '2027-11-07T01:30:00')
+           data.get('report', {}).get('time') == '2027-11-07T01:30:00-05:00')
     saved = json.load(open(p.REPORTS_FILE, encoding='utf-8'))
     new = next((e for e in saved if e.get('note') == 'froze in the repeated hour'), {})
     report(f"and saved in the old format, local wall time ({new.get('time')})",
@@ -459,7 +459,7 @@ async def saved_files():
     p2 = make_proxy()
     times = [r['time'] for r in p2._reports_payload()['reports']]
     report(f"after a restart both marks list in local wall time, newest first ({times})",
-           times == ['2027-11-07T01:30:00', '2027-11-06T20:00:00'])
+           times == ['2027-11-07T01:30:00-05:00', '2027-11-06T20:00:00-04:00'])
     r = await p2.handle_report_remove(Req({'time': '2027-11-07T01:30:00', 'note': 'froze in the repeated hour'}))
     left = [e.get('note') for e in json.load(open(p2.REPORTS_FILE, encoding='utf-8'))]
     report(f"a mark can be removed by the time the page shows ({r.status}, {left})",
@@ -478,7 +478,7 @@ async def shown():
     data = json.loads(r.text)
     # Ten real minutes before 03:05 EDT is 01:55 EST.
     report(f"'10 minutes ago' across spring forward is 01:55 local ({data.get('report', {}).get('time')})",
-           data.get('report', {}).get('time') == '2027-03-14T01:55:00')
+           data.get('report', {}).get('time') == '2027-03-14T01:55:00-05:00')
     line = next((l for l in reversed(LOG.lines) if '[REPORT] Problem marked' in l), '')
     report(f"the [REPORT] log line names local wall time ({line})", '01:55' in line)
     if os.path.exists(p.REPORTS_FILE):

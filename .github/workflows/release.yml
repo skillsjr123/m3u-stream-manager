@@ -28,6 +28,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -54,10 +55,11 @@ jobs:
           for t in test_*.py; do
             case "$t" in test_config.py) continue;; esac
             # Each script ends with "N/M passed"; not every one sets its exit code.
-            python "$t" > "$t.out" 2>&1 && code=0 || code=$?
+            # One that hangs is stopped after 5 minutes and prints where it was.
+            timeout -s ABRT 300 python -X faulthandler "$t" > "$t.out" 2>&1 && code=0 || code=$?
             score=$(grep -Eo '[0-9]+/[0-9]+ (checks )?passed' "$t.out" | tail -1 | cut -d' ' -f1 || true)
             if [ "$code" = 0 ] && [ -n "$score" ] && [ "${score%/*}" = "${score#*/}" ]; then echo "ok    $t $score"; else
-              case " $KNOWN_FAILING " in *" $t "*) echo "known $t";; *) echo "FAIL  $t"; grep -F '[FAIL]' "$t.out" || true; echo "--- last lines"; tail -20 "$t.out"; bad="$bad $t";; esac
+              case " $KNOWN_FAILING " in *" $t "*) echo "known $t";; *) echo "FAIL  $t"; grep -F '[FAIL]' "$t.out" || true; echo "--- last lines"; tail -60 "$t.out"; bad="$bad $t";; esac
             fi
           done
           [ -z "$bad" ] || { echo "Failed:$bad"; exit 1; }
@@ -76,6 +78,7 @@ jobs:
   image:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -138,6 +141,7 @@ jobs:
     needs: image
     if: startsWith(github.ref, 'refs/tags/v') && vars.DOCKERHUB_REPO != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write          # to create the GitHub Release
     steps:
