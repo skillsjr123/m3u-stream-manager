@@ -85,15 +85,30 @@ async def check(label, fn):
     report(label, ok, extra)
 
 
+class AppTime:
+    """The time module as the app sees it. The real one stays as it is: the
+    event loop keeps its own timeouts by it."""
+    def __init__(self, clock):
+        self.clock = clock
+
+    def monotonic(self):
+        return self.clock.t
+
+    def time(self):
+        return self.clock.base.timestamp() + self.clock.t - 50_000
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class Clock:
-    """time.monotonic, time.time and utcnow moved by hand."""
+    """The app's clocks, moved by hand."""
     def __init__(self):
         self.t = 50_000.0
         self.base = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
 
     def __enter__(self):
-        self.ps = [patch.object(m.time, 'monotonic', lambda: self.t),
-                   patch.object(m.time, 'time', lambda: self.base.timestamp() + self.t - 50_000),
+        self.ps = [patch.object(m, 'time', AppTime(self)),
                    patch.object(m, 'utcnow', lambda: self.base + timedelta(seconds=self.t - 50_000))]
         for p in self.ps:
             p.start()
