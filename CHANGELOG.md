@@ -15,6 +15,36 @@ see exactly what an update patches before you pull it.
 - The version you are running is shown at the foot of the dashboard (What's new),
   and in the first lines of the log.
 
+## [1.2.0] - 2026-12-22
+
+Tells you when a channel is slow at the provider, looks after recordings, and
+smooths over more provider trouble.
+
+### Added
+- Slow channels: when the provider sends a channel slower than it plays, every TV
+  on it buffers although no request fails. The app now notices within about two
+  minutes, says so on the home page, on the channel's card and in the log, and
+  tries one other account. If that one is slow too, it says the channel itself is
+  the problem. The limit is under Settings, Account switching: Slow channel below
+  (75% of normal speed; 0 turns it off).
+- Emby recordings: a channel Emby is recording is kept going with nobody
+  watching, and its card says Recording. Before, it could be ended after a few
+  minutes as a stream left behind.
+
+### Fixed
+- Two provider restarts in a row no longer make the picture's clock jump back.
+- After a provider silence of 2 to 5 minutes, a running player carries on instead
+  of starting over.
+- When the provider briefly answers with an older copy of a playlist, viewers no
+  longer see the last half minute again.
+- Providers that answer with a list of qualities: the best one is served through
+  the app like any other channel, so failures are handled and the account is not
+  handed out while it is in use.
+- Notifications held for quiet hours survive a restart, and one that can't be
+  sent (the internet being out, for example) is tried again for up to 45 minutes.
+- Fix mislabeled audio now also works when the provider cuts audio frames across
+  packets.
+
 ## [1.1.1] - 2026-12-22
 
 Fixes from a full review of the app. No new settings, and nothing to change
