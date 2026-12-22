@@ -3715,6 +3715,12 @@
                                             briefly.</td>
                                         <td><button class="linkbtn" type="button" data-settings="serving">Mark feed restarts</button>
                                             <button class="linkbtn" type="button" data-settings="serving">Smooth feed restarts</button></td></tr>
+                                    <tr><td>Channel coming in slowly</td>
+                                        <td>Sometimes the provider answers everything but sends new video slower than it plays, so every TV on
+                                            that channel buffers. The proxy notices within about two minutes, says so on the home page and on the
+                                            channel's card, and tries one other account. If that one is slow too, the channel itself is the
+                                            problem: another channel showing the same thing will play better.</td>
+                                        <td><button class="linkbtn" type="button" data-settings="rotation">Slow channel below</button></td></tr>
                                     <tr><td>Rate limited</td>
                                         <td>Pauses new requests to the provider and retries one at a time. No account is blamed.</td>
                                         <td><button class="linkbtn" type="button" data-settings="protection">Provider protection</button></td></tr>
@@ -3732,7 +3738,8 @@
                                             been down for 2 minutes; a shorter outage is only noted in the log.</td>
                                         <td><button class="linkbtn" type="button" data-settings="down">Outage videos</button></td></tr>
                                     <tr><td>Stream stuck or abandoned</td>
-                                        <td>With Emby connected, a stream nobody is watching is shut down and its account freed.</td>
+                                        <td>With Emby connected, a stream nobody is watching is shut down and its account freed. A channel
+                                            Emby is recording is left alone until the recording ends.</td>
                                         <td><button class="linkbtn" type="button" data-settings="emby">Media server</button></td></tr>
                                     <tr><td>Slow to start on Roku</td>
                                         <td>The audio label is corrected when that's safe. See below.</td>
@@ -3890,13 +3897,14 @@
                             </table>
                         </div>
                         <p>The status sentence names the worst thing first: a channel that stopped, no free account, a channel down at
-                            the provider, a channel switching accounts, or an account failing. An account at its watch-time cap is
+                            the provider, a channel coming in slowly, a channel switching accounts, or an account failing. An account at its watch-time cap is
                             not a problem: it rests until the daily reset, and its bar turns red. Last 24 hours leaves out smaller
                             hiccups; Find it in the log shows them.</p>
 
                         <div class="ssub">Now playing cards</div>
                         <ul>
-                            <li><strong>Order.</strong> Stopped first, then starting or switching accounts, then paused, then playing.</li>
+                            <li><strong>Order.</strong> Stopped first, then starting, switching accounts or coming in slowly, then paused, then playing.</li>
+                            <li><strong>Recording.</strong> Emby is recording this channel. Its stream is kept going with nobody watching.</li>
                             <li><strong>Each card.</strong> The channel's logo from your channel list (or its initials when it has none), one line on how the channel is doing, then its account, how long it has been
                                 playing, and the audio when it needs attention. <strong>Details</strong> holds the rest.</li>
                             <li><strong>Not through the proxy.</strong> Channels the media server plays without this proxy are marked as such.</li>
@@ -4900,6 +4908,10 @@
             if (down.length) items.push({ tone: 'amber', short: `${down.length} down`,
                 text: down.length === 1 ? `${down[0]} is down at the provider. Anyone tuning in sees the channel-down video.`
                     : `${down.length} channels are down at the provider: ${nameList(down)}.` });
+            const slow = streams.filter(s => s.slow && !stopped.includes(s.channel)).map(s => s.channel);
+            if (slow.length) items.push({ tone: 'amber', short: `${slow.length} slow`,
+                text: slow.length === 1 ? `${slow[0]} is coming in slowly from the provider and may buffer.`
+                    : `${slow.length} channels are coming in slowly from the provider: ${nameList(slow)}.` });
             if (switching.length) items.push({ tone: 'amber', short: `${switching.length} switching`,
                 text: switching.length === 1 ? `${switching[0]} is switching to another account.`
                     : `${switching.length} channels are switching accounts: ${nameList(switching)}.` });
@@ -5456,7 +5468,7 @@ void main() {
         function streamRank(st) {
             if (st.discovered) return 4;
             if (st.state === 'failed' || st.is_ghost) return 0;
-            if (st.state === 'starting' || st.retry_count > 0 || st.failover_pending) return 1;
+            if (st.state === 'starting' || st.retry_count > 0 || st.failover_pending || (st.slow && st.state !== 'paused')) return 1;
             if (st.state === 'paused' || st.released) return 2;
             return 3;
         }
@@ -5472,9 +5484,18 @@ void main() {
             if (st.state === 'starting') return ['amber', 'Starting up.'];
             if (st.released) return ['blue', `Paused or stopped on the TV. Nothing has asked for it since ${ago(reload)}, so its account was handed back.`];
             if (st.state === 'paused') return ['blue', 'Paused.'];
+            if (st.slow) return ['amber', slowText(st.slow)];
             if (sv && sv.seconds_since_good !== null && sv.seconds_since_good > 60) return ['amber', `Playing, but no new video has arrived for ${ago(sv.seconds_since_good).replace(/ ago$/, '')}.`];
             if (st.consecutive_missing > 0) return ['amber', 'Playing, but the media server stopped reporting it.'];
+            if (st.recording && !(st.viewers || []).length) return ['green', 'Recording on the media server.'];
             return ['green', 'Playing smoothly.'];
+        }
+
+        // Every answer arrives, but with too little new video: viewers buffer though nothing fails.
+        function slowText(slow) {
+            const what = `Coming in slowly from the provider (${slow.percent}% of normal speed), so it may buffer.`;
+            if (slow.everywhere) return `${what} A second account is slow too, so it is the channel itself: another channel showing the same thing will play better.`;
+            return slow.tried ? `${what} Another account was tried.` : what;
         }
 
         const AUDIO_INFO = {
@@ -5584,6 +5605,8 @@ void main() {
                 if (st.is_ghost) addChip('Looks stopped', 'red', true);
                 if (st.failover_pending) addChip(`Old account held ${span(st.source_held_seconds || 0)}`, 'amber', true);
                 if (st.retry_count > 0) addChip(`Try ${st.retry_count}`, 'amber', false);
+                if (st.slow) addChip('Slow', 'amber', false);
+                if (st.recording) addChip('Recording', 'red', false);
 
                 const reload = st.last_reload_seconds_ago ?? st.last_seen_seconds_ago;
                 const quiet = st.released || state === 'paused';
@@ -10565,6 +10588,8 @@ void main() {
                            'Nothing to do. Viewers may have seen a short jump.'],
             starve: ['There was a long gap between playlist updates, which can show as buffering.',
                      'Nothing to do for a one-off. If it repeats at the same time of day, the provider or your connection may be slow then.'],
+            slow_feed: ['The provider sent this channel slower than it plays, so everyone watching it probably saw buffering. No request failed, and other channels were not affected.',
+                        'Not your connection or your server. Another channel showing the same thing usually plays fine. If one channel does this often, ask your provider about it.'],
             reload_failed: ['A playlist update failed once.',
                             'Nothing to do unless bigger problems follow it.'],
             emby_missing: ['Playback disappeared from the media server while the proxy was still sending it.',

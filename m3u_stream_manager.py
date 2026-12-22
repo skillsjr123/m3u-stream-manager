@@ -26,6 +26,7 @@ Requires config.ini with [emby] section for stream tracking and failover.
 
 import asyncio
 import base64
+import bisect
 import configparser
 import gzip
 import hashlib
@@ -145,6 +146,10 @@ class FailoverTuning:
     # edge grabs several segments from one playlist and legitimately does not
     # reload for ~30s, which fired a pointless switch on MSNBC at 21:12.
     starvation_gap_seconds = 60
+    # A feed that brings less than this share of real time over 90 s is slow:
+    # viewers buffer though nothing fails. Say so, and try one other account.
+    # 0 disables.
+    slow_feed_percent = 75
     # Proactive rotation. Mid-stream switches are invisible to viewers, so move
     # a channel to a fresh account after this long on one, before the account
     # has a chance to degrade. 0 disables.
@@ -345,7 +350,7 @@ class FailoverTuning:
             'portal_backoff_sources', 'portal_backoff_window',
             'portal_backoff_seconds',
             'zombie_resurrect_window', 'zombie_endlist_after',
-            'starvation_gap_seconds', 'proactive_rotate_minutes',
+            'starvation_gap_seconds', 'slow_feed_percent', 'proactive_rotate_minutes',
             'failure_probe_accounts', 'idle_release_minutes',
             'request_coalesce_seconds', 'transport_backoff_sources',
             'transport_backoff_window', 'lock_wait_seconds',
@@ -771,6 +776,17 @@ class AdtsRelabel:
         if chunks:
             yield done(chunks)
 
+    @classmethod
+    def _streams(cls, buf, pid):
+        """The sound of `pid` as one run of bytes: a frame may start in one PES
+        and end in the next."""
+        data, where = bytearray(), []
+        for part, spots in cls._pes(buf, pid):
+            where += [(len(data) + es, o, n) for es, o, n in spots]
+            data += part
+        if where:
+            yield bytes(data), where
+
     @staticmethod
     def _ics_predicts(br):
         br.get(1)
@@ -827,17 +843,28 @@ class AdtsRelabel:
         rep = {'frames': 0, 'main': 0, 'lc': 0, 'other': 0, 'predicts': 0,
                'unknown': 0, 'crc': 0}
         positions = []
+
+        def header(data, i):
+            """Frame length when an ADTS header can start here, else 0."""
+            if i + 7 > len(data) or data[i] != 0xFF or (data[i + 1] & 0xF6) != 0xF0 or (data[i + 2] >> 2) & 15 > 12:
+                return 0
+            n = ((data[i + 3] & 3) << 11) | (data[i + 4] << 3) | (data[i + 5] >> 5)
+            return n if n > 7 else 0
+
         for pid in cls._audio_pids(buf):
-            for data, where in cls._pes(buf, pid):
-                i = 0
+            for data, where in cls._streams(buf, pid):
+                starts = [w[0] for w in where]
+                i, synced = 0, False
                 while i + 7 <= len(data):
-                    if data[i] != 0xFF or (data[i + 1] & 0xF0) != 0xF0:
-                        i += 1
+                    flen = header(data, i)
+                    # Searching, not following on: the same bytes turn up inside
+                    # sound too, so the next header must be where this one says.
+                    if flen and not synced and i + flen + 7 <= len(data) and not header(data, i + flen):
+                        flen = 0
+                    if not flen:
+                        i, synced = i + 1, False
                         continue
-                    flen = ((data[i + 3] & 3) << 11) | (data[i + 4] << 3) | (data[i + 5] >> 5)
-                    if flen < 7:
-                        i += 1
-                        continue
+                    synced = True
                     profile = data[i + 2] >> 6
                     rep['frames'] += 1
                     rep['main' if profile == 0 else 'lc' if profile == 1 else 'other'] += 1
@@ -850,10 +877,8 @@ class AdtsRelabel:
                         elif used:
                             rep['predicts'] += 1
                     if profile == 0:
-                        for es0, o, n in where:
-                            if es0 <= i + 2 < es0 + n:
-                                positions.append(o + (i + 2 - es0))
-                                break
+                        es0, o, _ = where[bisect.bisect_right(starts, i + 2) - 1]
+                        positions.append(o + (i + 2 - es0))
                     i += flen
         if not relabel or not positions or not cls.safe(rep):
             return rep, buf
@@ -2017,6 +2042,8 @@ class ProblemScan:
         (r"never started playing after", 3, 'It never started playing', 'never_started'),
         (r"\[CHANNEL-ISSUE\]", 2, 'The channel kept failing', 'channel_issue'),
         (r"\[FAILOVER\] '.+' - ", 2, 'Moved to another account after a failure', 'failover'),
+        (r"\[SLOW\] '.+' is coming in slowly", 3, 'The provider sent it slower than it plays', 'slow_feed'),
+        (r"\[SLOW\] '.+' switched source", 2, 'Moved to another account mid-stream', 'rotate'),
         (r"\[ROTATE\]", 2, 'Moved to another account mid-stream', 'rotate'),
         (r"\[REFRESH\] '.+' switched source", 2, 'Moved to another account mid-stream', 'rotate'),
         (r"refused again .* after a fresh token", 2, 'An account was refused, moved to another', 'token_refused'),
@@ -2034,7 +2061,7 @@ class ProblemScan:
     ]
     _RULES = [(re.compile(p), sev, title, kind) for p, sev, title, kind in RULES]
     _KEYS = ('[HOLD]', '[BACKOFF]', '[SERVE]', '[CHANNEL-', '[PROVIDER-DOWN]', '[FAILOVER]',
-             '[ROTATE]', '[REFRESH]', '[STARVE]', '[EMBY-KILL]', '[SEGMENT]', '[ZOMBIE]', "Stream '")
+             '[ROTATE]', '[REFRESH]', '[STARVE]', '[SLOW]', '[EMBY-KILL]', '[SEGMENT]', '[ZOMBIE]', "Stream '")
     _LINE = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ - (\w+) - (.*)')
     _CHANNEL = re.compile(r"'(.{1,120}?)'(?=[\s:,.)]|$)")      # 'Women's Sports HD' is one name
 
@@ -2436,7 +2463,7 @@ ADVANCED_SETTINGS = frozenset({
     'failover.playlist_fetch_retries', 'failover.playlist_stale_seconds_hang', 'failover.refusal_repeat_minutes',
     'failover.mark_feed_restarts', 'failover.segment_stall_seconds', 'failover.endlist_grace_rounds',
     'failover.segment_probe_recheck_seconds', 'failover.lock_wait_seconds', 'failover.request_coalesce_seconds',
-    'failover.rotation_max_per_request', 'failover.failure_probe_accounts', 'failover.starvation_gap_seconds',
+    'failover.rotation_max_per_request', 'failover.failure_probe_accounts', 'failover.starvation_gap_seconds', 'failover.slow_feed_percent',
     'failover.transport_backoff_sources', 'failover.transport_backoff_window',
     'failover.rate_limit_probe_interval', 'failover.rate_limit_max_seconds', 'failover.cache_refresh_stagger',
     'failover.zombie_resurrect_window', 'failover.zombie_endlist_after', 'failover.down_retest_batch',
@@ -2608,6 +2635,10 @@ SETTINGS = (
     _f('starvation_gap_seconds', 'rotation', 'Switch when reloads stop for',
        'A reload gap this long while the media server shows a viewer triggers an account switch. 0 disables.',
        0, 600),
+    _f('slow_feed_percent', 'rotation', 'Slow channel below',
+       'When new video arrives slower than this share of normal speed for 90 seconds, the dashboard says so '
+       'and the channel tries one other account. 0 disables.',
+       0, 95, '%'),
     _f('idle_release_minutes', 'rotation', 'Idle release',
        'Release a channel\'s account after this long with no playlist reloads. 0 disables.',
        0, 1440, 'min'),
@@ -2738,7 +2769,7 @@ SETTINGS = (
 _SETTINGS_BY_KEY = {s.key: s for s in SETTINGS}
 
 # Release version. Bump it with every image you publish and add a CHANGELOG.md entry.
-APP_VERSION = '1.1.1'
+APP_VERSION = '1.2.0'
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -3344,6 +3375,61 @@ class ActiveStream:
         return self.retry_count < self.max_retries
 
 
+class FeedPace:
+    """
+    How fast a provider feed brings new video, against the clock.
+
+    A feed can answer every request and still fall behind: on 2026-12-21 one
+    channel got 330 s of video in 540 s, and every TV on it buffered while no
+    request failed. Counted from the provider's own segment numbers, so what a
+    late reload missed still counts as published.
+    """
+    WINDOW = 90             # seconds looked back over
+    PAUSE = 30              # no playlist for this long: start again
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.points: deque = deque()       # (when, seconds of video published so far)
+        self.media = 0.0
+        self.next_seq: Optional[int] = None
+
+    def add(self, first_seq: int, durations: List[float], now: float):
+        if self.points and now - self.points[-1][0] > self.PAUSE:
+            self.reset()
+        after = first_seq + len(durations)
+        if self.next_seq is not None and after < self.next_seq:
+            self.reset()
+        if self.next_seq is not None and durations:
+            new = after - self.next_seq
+            got = sum(durations[-new:]) if 0 < new <= len(durations) else \
+                (sum(durations) + (new - len(durations)) * sum(durations) / len(durations) if new else 0.0)
+            self.media += got
+        self.next_seq = after
+        self.points.append((now, self.media))
+        while len(self.points) > 1 and self.points[1][0] <= now - self.WINDOW:
+            self.points.popleft()
+
+    def share(self) -> Optional[float]:
+        """New video per second of real time over the window; None until there is a full one."""
+        if len(self.points) < 2:
+            return None
+        spent = self.points[-1][0] - self.points[0][0]
+        return (self.points[-1][1] - self.points[0][1]) / spent if spent >= self.WINDOW else None
+
+    def jump(self) -> float:
+        """The most video that arrived at once within the window."""
+        seen = [media for _, media in self.points]
+        return max((b - a for a, b in zip(seen, seen[1:])), default=0.0)
+
+    def behind(self) -> float:
+        """Seconds of video missing over the window."""
+        if len(self.points) < 2:
+            return 0.0
+        return (self.points[-1][0] - self.points[0][0]) - (self.points[-1][1] - self.points[0][1])
+
+
 class ChannelServe:
     """
     What the proxy is currently serving for one channel.
@@ -3420,6 +3506,19 @@ class ChannelServe:
         # its clock got to, after shifting).
         self.feed_gen: Optional[int] = None
         self.ts_gens: Dict[int, dict] = {}
+        # The address and segments of the provider's last playlist, to tell an
+        # older copy of it from a feed that restarted.
+        self.up_edge: Optional[str] = None
+        self.up_paths: Set[str] = set()
+        # A master playlist handed on as it is: the player fetches the rest
+        # from the provider itself and never reloads here.
+        self.master = False
+        # How fast the feed runs, and while it is too slow: since, percent,
+        # tried (another account was asked for), sources (slow on these).
+        self.pace = FeedPace()
+        self.slow_since: Optional[float] = None
+        self.slow: Optional[dict] = None
+        self.slow_before: Optional[Tuple[float, dict]] = None    # when the last slow spell ended, and it
         # Serialises concurrent reloads for this channel so only one can switch
         # accounts at a time.
         self.lock = asyncio.Lock()
@@ -4700,7 +4799,7 @@ class AuthMixin:
                         value = ''
             setattr(self, f'notify_{s.option}', value)
         self._notify_sent: Dict[str, float] = {}
-        self._notify_held: List[Tuple[str, str, str, List[str]]] = []
+        self._notify_held: List[Tuple[str, str, str, List[str]]] = self._load_held()
         self._notify_dropped: Dict[str, int] = {}
         self._notify_tested: Dict[str, float] = {}
         self._notify_tasks: Set[asyncio.Task] = set()
@@ -4739,6 +4838,7 @@ class AuthMixin:
         if self._in_quiet_hours(self._local_now()):
             if len(self._notify_held) < self.NOTIFY_HELD_MAX:
                 self._notify_held.append((event, title, message, dests))
+                self._save_held()
             else:
                 for d in dests:
                     self._notify_dropped[d] = self._notify_dropped.get(d, 0) + 1
@@ -4746,11 +4846,39 @@ class AuthMixin:
         for d in dests:
             self._notify_later(d, event, title, message)
 
+    HELD_FILE = 'notify_held.json'
+
+    def _load_held(self) -> List[Tuple[str, str, str, List[str]]]:
+        """What quiet hours were holding when the app last stopped."""
+        try:
+            with open(self.HELD_FILE, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        dests = {d for d, _ in NOTIFY_DESTS}
+        return [(str(h[0]), str(h[1]), str(h[2]), [d for d in h[3] if d in dests])
+                for h in (data if isinstance(data, list) else [])
+                if isinstance(h, list) and len(h) == 4 and isinstance(h[3], list)][:self.NOTIFY_HELD_MAX]
+
+    def _save_held(self):
+        try:
+            if not self._notify_held:
+                if os.path.exists(self.HELD_FILE):
+                    os.remove(self.HELD_FILE)
+                return
+            tmp = self.HELD_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self._notify_held, f)
+            os.replace(tmp, self.HELD_FILE)
+        except OSError as e:
+            logger.warning(f"Could not save {self.HELD_FILE}: {_err(e)}")
+
     def _flush_held_notifications(self):
         """Once quiet hours end, one summary per destination of what was held."""
         if not self._notify_held or self._in_quiet_hours(self._local_now()):
             return
         held, self._notify_held = self._notify_held, []
+        self._save_held()
         dropped_by, self._notify_dropped = self._notify_dropped, {}
         for d, _ in NOTIFY_DESTS:
             dropped = dropped_by.get(d, 0)
@@ -4768,11 +4896,26 @@ class AuthMixin:
 
     def _notify_later(self, dest: str, event: str, title: str, message: str):
         try:
-            t = asyncio.get_running_loop().create_task(self._notify_send(dest, event, title, message))
+            t = asyncio.get_running_loop().create_task(self._notify_deliver(dest, event, title, message))
         except RuntimeError:
             return
         self._notify_tasks.add(t)
         t.add_done_callback(self._notify_tasks.discard)
+
+    # The internet being out is when "the provider is down" is sent, so one that
+    # can't go out is tried again after these many seconds.
+    NOTIFY_RETRY_SECONDS = (30, 120, 600, 1800)
+    _NOTIFY_TRY_AGAIN = re.compile(r'no answer|could not (?:connect|reach)|HTTP (?:429|5\d\d)|Timeout|Disconnected|ClientOSError')
+
+    async def _notify_deliver(self, dest: str, event: str, title: str, message: str):
+        at = self._local_now()
+        why = await self._notify_send(dest, event, title, message)
+        for wait in self.NOTIFY_RETRY_SECONDS:
+            if not why or not self._NOTIFY_TRY_AGAIN.search(why):
+                return
+            await asyncio.sleep(wait)
+            why = await self._notify_send(dest, event, title,
+                                          f"{message}\n(From {at:%H:%M}. It could not be sent sooner.)")
 
     async def _notify_send(self, dest: str, event: str, title: str, message: str) -> Optional[str]:
         """Send one notification. Returns None when it went, otherwise why not,
@@ -6409,6 +6552,10 @@ class M3UHLSRedirectProxy(AuthMixin):
         # Used to match our streams with actual Emby sessions
         self.emby_sessions: Dict[str, dict] = {}
         self.emby_sessions_time: Optional[datetime] = None      # its last good answer
+        # Channels the media server is recording. A recording is nobody's session,
+        # so without this it looked like a stream left behind and was ended.
+        self.emby_recordings: Set[str] = set()
+        self._recordings_at = -1e9
         self._emby_since: Optional[datetime] = None             # answering without a break since
         
         # Outage videos: the defaults ship next to the app, custom ones live
@@ -7333,7 +7480,10 @@ class M3UHLSRedirectProxy(AuthMixin):
                     if note_success:
                         self._record_portal_success()
                     self.play_stats.request(self._acct_id(source), 'ok')
-                    return str(resp.url)
+                    # A master playlist only names the real one. Serving that one
+                    # keeps the player reloading here, where a failure can be fixed.
+                    return (self._pick_variant(body, str(resp.url)) if '#EXT-X-STREAM-INF' in body else None) \
+                        or str(resp.url)
         except Exception as e:
             # repr, not str: an asyncio.TimeoutError stringifies to nothing,
             # which made every hang on 2026-09-23 log as a blank message.
@@ -7758,7 +7908,113 @@ class M3UHLSRedirectProxy(AuthMixin):
             cutoff = now - self.AUDIO_FIX_TTL
             self._audio_fix = {k: v for k, v in self._audio_fix.items() if v[1] >= cutoff}
 
+    @staticmethod
+    def _media_info(body: str) -> Tuple[int, List[float], Set[str]]:
+        """(first sequence number, segment lengths, segment addresses) of a media playlist."""
+        first, durations, paths, length = 0, [], set(), 0.0
+        for line in body.splitlines():
+            line = line.strip()
+            if line.startswith('#EXT-X-MEDIA-SEQUENCE:'):
+                first = int(line.split(':', 1)[1].strip()) if line.split(':', 1)[1].strip().isdigit() else 0
+            elif line.startswith('#EXTINF:'):
+                try:
+                    length = float(line[8:].split(',')[0])
+                except ValueError:
+                    length = 0.0
+                length = length if 0 < length < 120 else 0.0
+            elif line and not line.startswith('#'):
+                durations.append(length)
+                paths.add(line.split('?')[0])
+        return first, durations, paths
+
+    def _judge_pace(self, serve: ChannelServe, first: int, durations: List[float]):
+        """Notice a feed that falls behind real time, and one that has caught up."""
+        limit = FailoverTuning.slow_feed_percent
+        if limit <= 0:
+            serve.slow = serve.slow_since = None
+            return
+        now = time.monotonic()
+        serve.pace.add(first, durations, now)
+        share = serve.pace.share()
+        if share is None:
+            return
+        name, src = serve.channel_name, serve.source.priority if serve.source else None
+        if share * 100 < limit and serve.pace.behind() >= 2 * serve.pace.jump():
+            if serve.slow_since is None:
+                serve.slow_since = now
+            if now - serve.slow_since < 10:
+                return                      # one late segment is not a slow feed
+            percent = int(round(share * 100))
+            if serve.slow is None:
+                # Slow spells come in bunches: one soon after another is the same
+                # trouble, and the other account has had its try.
+                same = serve.slow_before is not None and now - serve.slow_before[0] < self.SLOW_SAME_SECONDS
+                before = serve.slow_before[1] if same else {'tried': False, 'sources': set()}
+                serve.slow = {'since': time.time(), 'percent': percent, 'tried': before['tried'],
+                              'sources': before['sources'] | {src}}
+                logger.warning(f"[SLOW] '{name}' is coming in slowly from the provider on source {src}: "
+                               f"{percent}% of normal speed over the last {serve.pace.WINDOW}s")
+            elif src not in serve.slow['sources']:
+                serve.slow['sources'].add(src)
+                logger.warning(f"[SLOW] '{name}' is coming in slowly on source {src} too ({percent}%): the channel "
+                               f"itself is slow at the provider, not one account")
+            serve.slow['percent'] = percent
+        elif share >= 0.9:
+            serve.slow_since = None
+            if serve.slow is not None:
+                mins = (time.time() - serve.slow['since']) / 60
+                logger.info(f"[SLOW] '{name}' is back to normal speed on source {src} after {mins:.0f} min")
+                serve.slow_before, serve.slow = (now, serve.slow), None
+
+    SLOW_SAME_SECONDS = 600
+
+    def _slow_switch_due(self, serve: ChannelServe) -> bool:
+        """One other account is tried per slow spell, while someone is watching."""
+        return (serve.slow is not None and not serve.slow['tried'] and serve.source is not None
+                and (self._viewer_present(serve) or not self._emby_judges()))
+
+    def _slow_status(self, serve: Optional[ChannelServe]) -> Optional[dict]:
+        if serve is None or serve.slow is None:
+            return None
+        s = serve.slow
+        return {'percent': s['percent'], 'since_epoch': int(s['since'] * 1000), 'tried': s['tried'],
+                'everywhere': len(s['sources']) > 1}
+
+    @staticmethod
+    def _pick_variant(body: str, base: str) -> Optional[str]:
+        """The best media playlist a master playlist names, or None when it must
+        be left whole (its sound is a playlist of its own)."""
+        best, best_rate, rate = None, -1, None
+        for line in body.splitlines():
+            line = line.strip()
+            if line.startswith('#EXT-X-MEDIA:') and 'TYPE=AUDIO' in line and 'URI="' in line:
+                return None
+            if line.startswith('#EXT-X-STREAM-INF:'):
+                m = re.search(r'(?<![\w-])BANDWIDTH=(\d+)', line)
+                rate = int(m.group(1)) if m else 0
+            elif line and not line.startswith('#') and rate is not None:
+                if rate > best_rate:
+                    best, best_rate = urllib.parse.urljoin(base, line), rate
+                rate = None
+        return best
+
     async def _rewrite_for(self, serve: ChannelServe, body: str, edge_url: str) -> str:
+        serve.master = '#EXT-X-STREAM-INF' in body
+        if not serve.master:
+            first, durations, paths = self._media_info(body)
+            if (serve.up_edge == edge_url and serve.up_seq is not None and serve.bridge is None
+                    and serve.last_good_body and first < serve.up_seq <= first + len(durations)
+                    and paths & serve.up_paths):
+                # The same playlist, one step old (its servers do not always
+                # agree). Taken for a restart, it would play the window again.
+                logger.debug(f"[SERVE] '{serve.channel_name}' got an older copy of its playlist "
+                             f"({serve.up_seq} -> {first}) - keeping the newer one")
+                serve.out_time = utcnow()
+                return serve.last_good_body
+            if serve.up_edge != edge_url or serve.bridge is not None:
+                serve.pace.reset()
+            serve.up_edge, serve.up_paths = edge_url, paths
+            self._judge_pace(serve, first, durations)
         fix = await self._needs_audio_fix(serve.channel_name, edge_url, body)
         if FailoverTuning.mark_feed_restarts and FailoverTuning.smooth_timestamps:
             # Numbering first: it decides which feed generation the segment
@@ -7776,8 +8032,15 @@ class M3UHLSRedirectProxy(AuthMixin):
         serve.feed_gen = gen
         serve.ts_gens[gen] = {'prev': prev}
         if len(serve.ts_gens) > 4:
+            # The newest feed that delivered anything stays, however old: the
+            # next one's clock carries on from it.
+            timed = max((g for g, v in serve.ts_gens.items() if v.get('end') is not None), default=None)
             for old in sorted(serve.ts_gens)[:-4]:
-                del serve.ts_gens[old]
+                if old != timed:
+                    gone = serve.ts_gens.pop(old)
+                    for v in serve.ts_gens.values():
+                        if v.get('prev') == old:
+                            v['prev'] = gone.get('prev')
 
     # A gap this long between playlists means a new ingest, not a restart.
     SEQ_RESET_SECONDS = 120
@@ -7995,9 +8258,15 @@ class M3UHLSRedirectProxy(AuthMixin):
         if 'offset' not in g:
             offset = 0
             prev = serve.ts_gens.get(g['prev']) if g.get('prev') is not None else None
+            exact = g.get('exact')
+            while prev and prev.get('end') is None:
+                # A feed that never delivered a segment (refused at once, then
+                # another account): carry on from the one before it.
+                exact = exact or prev.get('exact')
+                prev = serve.ts_gens.get(prev['prev']) if prev.get('prev') is not None else None
             if prev and prev.get('end') is not None:
                 gap = (prev['end'] - first + half) % w - half
-                if g.get('exact'):
+                if exact:
                     # Into or out of the reconnecting card: always carry on
                     # exactly, however close the two clocks happen to be.
                     offset = gap % w
@@ -8616,6 +8885,13 @@ class M3UHLSRedirectProxy(AuthMixin):
         age = (utcnow() - stream.last_emby_confirm).total_seconds()
         return age <= FailoverTuning.poll_interval * 3
     
+    @staticmethod
+    def _kept_alive(serve: ChannelServe):
+        """The old playlist was handed out again: the player is still here, so
+        what comes next continues its numbering instead of starting over."""
+        if serve.out_time is not None:
+            serve.out_time = utcnow()
+
     START_WAIT_SECONDS = 20       # a second request waits this long for a channel that is starting
 
     async def _serve_channel_playlist(self, channel_name: str, request: web.Request,
@@ -8680,6 +8956,15 @@ class M3UHLSRedirectProxy(AuthMixin):
                     body = await self._try_switch_source(
                         serve, f"reload gap {gap:.0f}s", tag='STARVE')
                 
+                # The feed answers but brings too little video: see whether
+                # another account does better, once.
+                if body is None and self._slow_switch_due(serve):
+                    waited = serve.next_switch_attempt
+                    body = await self._try_switch_source(
+                        serve, f"only {serve.slow['percent']}% of normal speed", tag='SLOW')
+                    if serve.slow is not None and (body is not None or serve.next_switch_attempt != waited):
+                        serve.slow['tried'] = True
+
                 # Proactive: move off an account before it has been on one too long.
                 if (body is None and serve.source is not None
                         and FailoverTuning.proactive_rotate_minutes > 0):
@@ -8720,6 +9005,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             if body is None:
                 logger.info(f"[SERVE] '{channel_name}' is still starting - asking the player to try again")
                 return web.Response(text="Still starting - try again", status=503, headers={'Retry-After': '2'})
+            self._kept_alive(serve)
             return web.Response(text=body, content_type='application/vnd.apple.mpegurl',
                                 headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
 
@@ -8891,6 +9177,8 @@ class M3UHLSRedirectProxy(AuthMixin):
                            f"{held:.0f}s - stream kept alive")
                 serve.refusal_hold_since = None
             self._record_serve_success(channel_name)
+        else:
+            self._kept_alive(serve)
         return web.Response(
             text=body,
             content_type='application/vnd.apple.mpegurl',
@@ -9514,6 +9802,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             
             # Build set of channels currently playing (for quick lookup)
             playing_channels = set(emby_playing_channels.keys())
+            await self._check_recordings(headers, playing_channels)
             paused_channels = set()
             for channel, sessions_list in emby_playing_channels.items():
                 # If ALL sessions for this channel are paused, consider it paused
@@ -9579,6 +9868,10 @@ class M3UHLSRedirectProxy(AuthMixin):
                         else:
                             logger.info(f"Stream '{channel}' recovered after failover")
                 
+                elif channel in self.emby_recordings and stream.source is not None:
+                    stream.confirm_from_emby(False)
+                    self.emby_channels_seen[channel] = utcnow()
+
                 elif channel in paused_channels:
                     # All sessions for this channel are paused
                     stream.confirm_from_emby(is_paused=True)
@@ -9659,6 +9952,61 @@ class M3UHLSRedirectProxy(AuthMixin):
         except Exception as e:
             logger.debug(f"Emby poll error: {_err(e)}")
     
+    RECORDINGS_EVERY = 20           # seconds between looks at the media server's timers
+
+    async def _check_recordings(self, headers: dict, playing: Set[str]):
+        """
+        Ask which channels are being recorded, only while a channel is open that
+        no session shows. A failed look keeps the last answer: ending a recording
+        is worse than holding an account a little longer.
+        """
+        if not any(s.source is not None and s.channel_name not in playing for s in self.active_streams.values()):
+            self.emby_recordings = set()
+            return
+        now = time.monotonic()
+        if now - self._recordings_at < self.RECORDINGS_EVERY:
+            return
+        self._recordings_at = now
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(f"{self.emby_url}/emby/LiveTv/Timers", headers=headers) as response:
+                    if response.status != 200:
+                        logger.debug(f"recordings: HTTP {response.status}")
+                        return
+                    data = await response.json(content_type=None)
+        except Exception as e:
+            logger.debug(f"recordings: {_err(e)}")
+            return
+        found = self._recording_channels(data, utcnow())
+        for ch in sorted(found - self.emby_recordings):
+            logger.info(f"[RECORDING] the media server is recording '{log_safe(ch)}' - keeping its stream going")
+        self.emby_recordings = found
+
+    @staticmethod
+    def _recording_channels(data, now: datetime) -> Set[str]:
+        """Channels with a recording under way, by its status or by its times."""
+        items = data.get('Items') if isinstance(data, dict) else data
+        out = set()
+        for t in items if isinstance(items, list) else ():
+            if not isinstance(t, dict) or not t.get('ChannelName'):
+                continue
+            status = str(t.get('Status') or '').lower()
+            if status in ('cancelled', 'completed', 'error'):
+                continue
+            going = status == 'inprogress'
+            if not going:
+                try:
+                    start, end = (datetime.fromisoformat(re.sub(r'(\.\d{1,6})\d*', r'\1', str(t[k])).replace('Z', '+00:00'))
+                                  for k in ('StartDate', 'EndDate'))
+                    start, end = (d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d for d in (start, end))
+                    going = (start - timedelta(seconds=int(t.get('PrePaddingSeconds') or 0)) <= now
+                             <= end + timedelta(seconds=int(t.get('PostPaddingSeconds') or 0)))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+            if going:
+                out.add(str(t['ChannelName']))
+        return out
+
     async def end_paused_channel(self, channel: str, by: str) -> dict:
         """End Now: end a channel left paused (usually a TV switched off on it).
 
@@ -10127,6 +10475,8 @@ class M3UHLSRedirectProxy(AuthMixin):
                 continue
             if now - serve.last_request < limit:
                 continue
+            if serve.master and self._viewer_present(serve):
+                continue            # it plays straight from the provider, on this account
             src = serve.source
             if serve.stream_key:
                 src.remove_stream(serve.stream_key, until=serve.last_request)
@@ -10137,6 +10487,8 @@ class M3UHLSRedirectProxy(AuthMixin):
             serve.edge_url = None
             serve.released_at = serve.last_request
             serve.last_request = None      # a resume must not look like starvation
+            serve.pace.reset()
+            serve.slow = serve.slow_since = None
             serve.idle = True
     
     def _emby_judges(self) -> bool:
@@ -10454,6 +10806,8 @@ class M3UHLSRedirectProxy(AuthMixin):
                 'ghost_reason': self._ghost_reason(stream),
                 'failover_pending': stream.failover_pending,
                 'audio': self._audio_status(stream.channel_name),
+                'slow': None if released else self._slow_status(sv),
+                'recording': stream.channel_name in self.emby_recordings,
                 'logo': self._has_logo(stream.channel_name),
                 'viewers': self._viewers_for(stream),
                 'source_held_seconds': (
@@ -10570,7 +10924,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                           'provider_down_channels', 'down_channels', 'emby_configured', 'media_servers',
                           # Harmless facts the Guide shows everyone.
                           'cached_channels', 'emby_sessions_count', 'watch_cap_seconds', 'daily_reset')
-    VIEWER_STREAM_KEYS = ('channel', 'logo', 'state', 'playback_seconds', 'released', 'discovered', 'is_ghost',
+    VIEWER_STREAM_KEYS = ('channel', 'logo', 'state', 'playback_seconds', 'released', 'discovered', 'is_ghost', 'slow', 'recording',
                           'retry_count', 'failover_pending', 'last_reload_seconds_ago')
 
     def _viewer_status(self, full: dict) -> dict:
@@ -12084,6 +12438,13 @@ class M3UHLSRedirectProxy(AuthMixin):
                         return {'state': 'refused' if meaning == 'refused' else 'failed',
                                 'why': 'A page came back instead of a playlist'}
                     base_url = str(resp.url)
+                variant = self._pick_variant(body, base_url) if '#EXT-X-STREAM-INF' in body else None
+                if variant:
+                    async with session.get(variant, allow_redirects=True) as resp:
+                        if resp.status != 200:
+                            return self._test_refusal(resp.status)
+                        body = await _read_text(resp)
+                        base_url = str(resp.url)
                 seg, dur = None, None
                 for line in body.splitlines():
                     line = line.strip()
