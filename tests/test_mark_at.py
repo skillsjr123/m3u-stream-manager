@@ -58,7 +58,7 @@ async def main():
     st, data = await post(p, {'at': utc, 'note': 'NBC 4 froze yesterday'})
     ok.append(report(f"accepted (HTTP {st})", st == 200))
     ok.append(report(f"stored in local time ({data.get('report', {}).get('time')})",
-                     data.get('report', {}).get('time') == when.isoformat(timespec='seconds')))
+                     data.get('report', {}).get('time') == when.astimezone().isoformat(timespec='seconds')))
     ok.append(report("no log warning when the log reaches that far", data.get('warning') is None))
 
     print("\nTest 2: refused times")
@@ -70,7 +70,7 @@ async def main():
     ok.append(report("garbage refused", st == 400))
     st, data = await post(p, {'at': (now + timedelta(seconds=30)).isoformat()})
     ok.append(report("a few seconds of clock difference is allowed and clamped to now",
-                     st == 200 and data['report']['time'] <= datetime.now().isoformat(timespec='seconds')))
+                     st == 200 and datetime.fromisoformat(data['report']['time']) <= datetime.now().astimezone()))
 
     print("\nTest 3: minutes_ago still works")
     st, data = await post(p, {'minutes_ago': 15, 'note': 'quick one'})

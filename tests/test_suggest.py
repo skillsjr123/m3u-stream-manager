@@ -117,8 +117,8 @@ async def main():
     report("an admin gets the moments, not cached", r.status == 200 and r.headers.get('Cache-Control') == 'no-store')
     report("only moments inside the window", all(x['channel'] != 'OLD' for x in mo))
     report("viewer-facing first", [x['channel'] for x in mo] == ['FOX 2', 'ESPN'] and mo[0]['severity'] == 3)
-    report("the hold and the give-up are one moment", mo[0]['at'] == t1.isoformat()
-           and mo[0]['until'] == (t1 + timedelta(seconds=40)).isoformat()
+    report("the hold and the give-up are one moment", mo[0]['at'] == t1.astimezone().isoformat()
+           and mo[0]['until'] == (t1 + timedelta(seconds=40)).astimezone().isoformat()
            and sum(d['count'] for d in mo[0]['details']) == 2)
     report("who was watching is named", mo[0]['viewers'] == [{'user': 'avery', 'device': 'Living Room TV'}])
     report("the suggested note names the channel but not the person",

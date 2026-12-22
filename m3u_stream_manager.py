@@ -27,6 +27,7 @@ Requires config.ini with [emby] section for stream tracking and failover.
 import asyncio
 import base64
 import configparser
+import gzip
 import hashlib
 import hmac
 import io
@@ -363,7 +364,11 @@ class FailoverTuning:
             return
         for name in cls.KEYS:
             if config.has_option('failover', name):
-                setattr(cls, name, config.getint('failover', name))
+                try:
+                    setattr(cls, name, config.getint('failover', name))
+                except (ValueError, configparser.Error):
+                    raw = config.get('failover', name, raw=True)
+                    logger.warning(f"[failover] {name} = {raw!r} is not a whole number; using {getattr(cls, name)}")
         logger.info(f"Failover tuning: failover after "
                     f"{cls.missing_polls_before_failover * cls.poll_interval}s absent, "
                     f"never-started at {cls.never_started_seconds}s, "
@@ -376,6 +381,15 @@ class FailoverTuning:
 # Code defaults, captured before config.ini overrides them, so the dashboard can
 # show what each setting falls back to.
 FAILOVER_DEFAULTS = {name: getattr(FailoverTuning, name) for name in FailoverTuning.KEYS}
+
+
+PAGE_TEXT_MAX = 8192      # of a page's code; the message is at the top, and the rest only costs time
+
+
+def page_text(body: Optional[str]) -> str:
+    """The words on a page a provider sent in place of a playlist."""
+    text = re.sub(r'(?is)<(script|style)\b.*?</\1>', ' ', (body or '')[:PAGE_TEXT_MAX])
+    return ' '.join(re.sub(r'<[^<>]*>', ' ', text).split()) or '(empty response)'
 
 
 class ProviderResponses:
@@ -428,7 +442,9 @@ class ProviderResponses:
     @classmethod
     def classify_body(cls, body: Optional[str]) -> str:
         """Meaning of a 200 response that is not a playlist."""
-        text = (body or '').lower()
+        # As it was sent, and as the Provider responses helper shows it: a
+        # phrase suggested there must match the page it came from.
+        text = (body or '').lower() + '\n' + page_text(body).lower()
         if any(p.lower() in text for p in cls.provider_error_text):
             return 'provider_error'
         return 'refused'
@@ -565,7 +581,7 @@ class TsTime:
 
     @classmethod
     def _walk(cls, buf):
-        """Yield (pes_header_offset or None, pcr_offset or None) per packet."""
+        """Yield (pes_header_offset or None, pcr_offset or None, end of packet) per packet."""
         off = buf.find(b'\x47')
         n = len(buf)
         while 0 <= off and off + cls.TS <= n:
@@ -586,7 +602,7 @@ class TsTime:
                     and buf[p] == 0 and buf[p + 1] == 0 and buf[p + 2] == 1 \
                     and (buf[p + 3] == 0xBD or 0xC0 <= buf[p + 3] <= 0xEF):
                 pes = p
-            yield pes, pcr
+            yield pes, pcr, off + cls.TS
             off += cls.TS
 
     @classmethod
@@ -596,14 +612,14 @@ class TsTime:
         ref = None
         lo_d = hi_d = 0
         video = []
-        for pes, _ in cls._walk(buf):
+        for pes, _, end in cls._walk(buf):
             if pes is None:
                 continue
             flags = buf[pes + 7] >> 6
             if flags not in (2, 3):
                 continue
             pts = cls._get(buf, pes + 9)
-            dts = cls._get(buf, pes + 14) if flags == 3 and pes + 19 <= len(buf) else pts
+            dts = cls._get(buf, pes + 14) if flags == 3 and pes + 19 <= end else pts
             if ref is None:
                 ref = dts
             # Distances from the first value, signed, so a wrap inside the
@@ -630,7 +646,7 @@ class TsTime:
             return buf
         out = bytearray(buf)
         w = cls.WRAP
-        for pes, pcr in cls._walk(buf):
+        for pes, pcr, end in cls._walk(buf):
             if pcr is not None:
                 b = out
                 base = (b[pcr] << 25) | (b[pcr + 1] << 17) | (b[pcr + 2] << 9) | (b[pcr + 3] << 1) | (b[pcr + 4] >> 7)
@@ -644,7 +660,7 @@ class TsTime:
                 flags = out[pes + 7] >> 6
                 if flags in (2, 3):
                     cls._put(out, pes + 9, (cls._get(out, pes + 9) + offset) % w)
-                    if flags == 3 and pes + 19 <= len(out):
+                    if flags == 3 and pes + 19 <= end:
                         cls._put(out, pes + 14, (cls._get(out, pes + 14) + offset) % w)
         return bytes(out)
 
@@ -883,21 +899,43 @@ class AdtsRelabel:
 
 INVISIBLE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]')
 MARKED = re.compile(r'\u200c(\u200d{4}|\u200d{2})([^\u200b-\u200f\u2060-\u206f]{0,300}?)\u200c')
-URL = re.compile(r'\b(?:https?|rtsp|rtmp|udp|tcp)://[^\s"\'<>()\[\]]+', re.I)
-IPV4 = re.compile(r'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])')
+# Any scheme, with an IPv6 host in brackets too.
+URL = re.compile(r'\b[a-z][a-z0-9+.-]{1,15}://(?:[^\s"\'<>()\[\]/@]*@)?(?:\[[^\]\s]*\])?[^\s"\'<>()\[\]]*', re.I)
+ENCODED_URL = re.compile(r'\b[a-z][a-z0-9+.-]{1,15}%3a%2f%2f[^\s"\'<>&]*', re.I)
+# A full stop after an address ends the sentence, not the address.
+IPV4 = re.compile(r'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)')
 # Any run of hex digits and colons with at least two colons: short forms
 # (2607:fb90::1) included. Candidates are checked with ipaddress before use,
 # so clock times (12:30:45) and MAC addresses never count.
-IPV6 = re.compile(r'(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]{2,39}(?![\w:])', re.I)
+IPV6 = re.compile(r'(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]{2,46}(?![\w:])', re.I)
 HEX32 = re.compile(r'(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])', re.I)
 UUID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
-EMAIL = re.compile(r'\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b')
+EMAIL = re.compile(r'\b[\w.+-]{1,64}(?:@|%40)[\w-]+(?:\.[\w-]+)+\b', re.I)
 TLDS = ('com|net|org|xyz|io|tv|me|info|co|us|uk|ca|de|nl|fr|eu|biz|app|dev|cloud|live|'
         'online|site|top|club|pro|link|stream|one|cc|ru|in|au|br|es|it|pl|se|no|ch|be|at|duckdns|ddns|'
         'cx|to|ws|su|tk|ml|ga|cf|gq|ly|la|vip|lol|fun|icu|rocks|space|website|tech|store|shop|host|'
         'network|digital|media|world|zone|today|cam|xxx|asia|mobi|name|tw|hk|sg|my|ph|vn|kr|jp|cn|ir|'
-        'tr|ua|ro|cz|sk|hu|gr|pt|dk|fi|ie|lt|lv|ee|is|mx|ar|cl|pe|ve|za|ng|ke|eg|ae|sa|il|pk|bd|nz')
-HOSTNAME = re.compile(r'\b(?:[a-z0-9-]+\.)+(?:' + TLDS + r')\b(?![\w-])', re.I)
+        'tr|ua|ro|cz|sk|hu|gr|pt|dk|fi|ie|lt|lv|ee|is|mx|ar|cl|pe|ve|za|ng|ke|eg|ae|sa|il|pk|bd|nz|'
+        'sbs|gg|pw|life|ai|watch|video|lu|bond|cfd|cyou|beauty|monster|quest|buzz|win|bid|tube|movie|show|'
+        'plus|zip|sh|im|st|fm|am|li|rs|bg|hr|si|cy|mt|md|by|kz|ge|ma|tn|dz|th|id|xn--[a-z0-9-]{2,59}')
+# Starts are taken once per name, and names are bounded, so a long dotted run
+# costs one pass instead of one per dot.
+_NAME_START = r'(?<![\w-])(?<!\w\.)'
+HOSTNAME = re.compile(_NAME_START + r'(?:[\w-]{1,63}\.){1,12}(?:' + TLDS + r')\b(?![\w-])', re.I)
+# Three parts or more, whatever the ending: new endings appear every year.
+HOST_ANY = re.compile(_NAME_START + r'(?:[a-z0-9-]{1,63}\.){2,12}[a-z][a-z-]{1,23}(?![\w-]|\.\w)', re.I)
+FILE_ENDINGS = frozenset('ts m3u m3u8 txt json log py mp4 mkv avi m4s m4v mov so dll exe ini html xml js css tmp bak '
+                         'gz conf srt vtt ass aac ac3 mp3 db lock pid sock yml yaml sql png jpg jpeg svg'.split())
+# Names that are also everyday words here. They identify nobody, and replacing
+# them everywhere would garble the log (or stop the export on its own wording).
+PLAIN_NAMES = frozenset('emby jellyfin plex kodi ffmpeg media server mediaserver private public account accounts user '
+                        'users device devices admin viewer proxy live stream streams playlist hls http https test local '
+                        'localhost home docker unraid tower main provider source channel channels'.split())
+LINE_MAX = 20000               # characters of one line looked at; the rest is cut
+_MEDIA_FILE = r'\.(mkv|mp4|m4v|avi|mov|wmv|webm|mpe?g|iso|ts|m2ts|strm|mp3|flac|m4a|srt|ass|sub|nfo|jpe?g|png)\b'
+MEDIA_PATH = re.compile(r'(?<![\w:/.%-])(?:[a-z]:\\|\\\\|/)(?:[^/\\\n"<>|]{1,200}[/\\]){1,20}[^/\\\n"<>|]{0,200}?' + _MEDIA_FILE, re.I)
+MEDIA_TAG = re.compile(r'^(\s*(?:title|artist|album|album_artist|show|comment|description|synopsis|composer|genre|'
+                       r'service_provider|location|filename)\s*: ).*$', re.I)
 
 # Path segments that say how a URL is built, never who it belongs to.
 SAFE_SEGMENTS = {
@@ -938,6 +976,9 @@ class Redactor:
         """A value that must never appear. Replaced by a fixed label."""
         if not value or len(value) < 3:
             return
+        for form in (urllib.parse.quote(value, safe=''), urllib.parse.quote(value), value.lower()):
+            if form != value and len(form) >= 8 and form not in self._exact:
+                self._exact[form] = label
         if len(value) < 8 or value.isdigit():
             # A short or all-digit password ("1234") would otherwise be cut out
             # of timestamps and byte counts; match it only as a whole word.
@@ -956,6 +997,8 @@ class Redactor:
         if kind == 'id' and (len(value) < 8 or value.isdigit()):
             return
         if kind in ('host', 'provider-host'):
+            if '.' not in value and ':' not in value:
+                return          # "emby", "media": a name on the home network only
             # Host names are case-insensitive, and urlsplit() lower-cases them:
             # a provider host registered from a parsed URL must still catch the
             # original spelling in a log line.
@@ -973,7 +1016,7 @@ class Redactor:
         when they are long enough to be distinctive (see _register_secrets).
         """
         value = (value or '').strip()
-        if len(value) >= 3 and value not in self._exact:
+        if len(value) >= 3 and value not in self._exact and value.lower() not in PLAIN_NAMES:
             self._words[value] = self.pseudo(kind, value, count=False)
             self._word_rx = None
 
@@ -1020,7 +1063,7 @@ class Redactor:
         return '<seg>' + (m.group(0) if m else '')
 
     def url(self, u: str) -> str:
-        m = re.match(r'([a-z]+)://([^/?#]*)([^?#]*)(\?[^#]*)?', u, re.I)
+        m = re.match(r'([a-z][a-z0-9+.-]*)://([^/?#]*)([^?#]*)(\?[^#]*)?', u, re.I)
         if not m:
             return '<url>'
         scheme, netloc, path, query = m.group(1), m.group(2), m.group(3), m.group(4) or ''
@@ -1033,13 +1076,17 @@ class Redactor:
         if query:
             kept = []
             for pair in query[1:].split('&'):
-                k, _, v = pair.partition('=')
+                k, eq, v = pair.partition('=')
+                if not eq or not re.fullmatch(r'[\w.\[\]-]{1,32}', k):
+                    kept.append('<x>')           # a bare token, not a name with a value
+                    continue
                 kept.append(f'{k}={v}' if k.lower() in SAFE_QUERY and re.fullmatch(r'[\w.,-]*', v) else f'{k}=<x>')
             out += '?' + '&'.join(kept)
         return out
 
     # ---- whole text ---------------------------------------------------
-    def text(self, s: str) -> str:
+    def known(self, s: str) -> str:
+        """Replace the values registered as private, and nothing else."""
         hrx = self._hosts_rx()
         if hrx:
             def hostrep(m):
@@ -1056,6 +1103,14 @@ class Redactor:
                 self.counts['known value'] += 1
                 return self._words[m.group(1)]
             s = rx.sub(word, s)
+        return s
+
+    def text(self, s: str) -> str:
+        if len(s) > LINE_MAX and '\n' not in s:
+            s = s[:LINE_MAX] + ' ... (line cut)'
+        if ':\\/\\/' in s:
+            s = s.replace('\\/', '/')            # a URL as JSON writes it
+        s = self.known(s)
 
         def marked(m):
             v = m.group(2)
@@ -1069,15 +1124,19 @@ class Redactor:
         s = MARKED.sub(marked, s)
         s = INVISIBLE.sub('', s)
         s = URL.sub(lambda m: self.url(m.group(0)), s)
-        s = EMAIL.sub(lambda m: self.pseudo('email', m.group(0).lower()), s)
+        s = ENCODED_URL.sub('<url>', s)
+        s = EMAIL.sub(lambda m: self.pseudo('email', m.group(0).lower().replace('%40', '@')), s)
         s = UUID.sub(lambda m: self.pseudo('id', m.group(0).lower()), s)
         s = HEX32.sub(lambda m: self.pseudo('id', m.group(0).lower()), s)
         s = IPV4.sub(lambda m: m.group(0) if _is_private(m.group(0)) or not _valid_ip(m.group(0))
                      or _is_version(s, m.start()) else self.pseudo('ip', m.group(0)), s)
-        s = IPV6.sub(lambda m: m.group(0) if _is_private(m.group(0)) or not _valid_ip(m.group(0))
-                     else self.pseudo('ip', m.group(0)), s)
-        s = HOSTNAME.sub(lambda m: m.group(0) if _is_code_name(m.group(0))
-                         else self.pseudo('host', m.group(0).lower()), s)
+        def v6(m):
+            ip, rest = _ipv6_part(m.group(0))
+            return m.group(0) if not ip or _is_private(ip) else self.pseudo('ip', ip) + rest
+        s = IPV6.sub(v6, s)
+        for rx in (HOSTNAME, HOST_ANY):
+            s = rx.sub(lambda m: m.group(0) if _not_a_host(m.group(0))
+                       else self.pseudo('host', m.group(0).lower()), s)
         return s
 
     def verify(self, s: str) -> Tuple[List[str], List[str]]:
@@ -1096,13 +1155,14 @@ class Redactor:
             if _valid_ip(m.group(0)) and not _is_private(m.group(0)) and not _is_version(s, m.start()):
                 sus.append('public ip')
         for m in IPV6.finditer(s):
-            if _valid_ip(m.group(0)) and not _is_private(m.group(0)):
+            ip, _ = _ipv6_part(m.group(0))
+            if ip and not _is_private(ip):
                 sus.append('public ip')
         if HEX32.search(s) or UUID.search(s):
             sus.append('raw id')
         if EMAIL.search(s):
             sus.append('email')
-        if any(not _is_code_name(h.group(0)) for h in HOSTNAME.finditer(s)):
+        if any(not _not_a_host(h.group(0)) for rx in (HOSTNAME, HOST_ANY) for h in rx.finditer(s)):
             sus.append('host name')
         for u in URL.findall(s):
             if re.search(r'=(?!<x>)[^&\s]{12,}', u):
@@ -1116,7 +1176,34 @@ CODE_NAMESPACES = ('system.', 'microsoft.', 'mediabrowser.', 'emby.')
 
 
 def _is_code_name(h: str) -> bool:
-    return h.lower().startswith(CODE_NAMESPACES)
+    """System.Net.Http and the like. emby.example.com is a server: code names
+    are written with capitals, addresses are not."""
+    parts = h.split('.')
+    if all(p[:1].isupper() for p in parts):
+        return True
+    return h[:1].isupper() and h.lower().startswith(CODE_NAMESPACES) and not re.fullmatch(TLDS, parts[-1])
+
+
+def _not_a_host(h: str) -> bool:
+    return _is_code_name(h) or h.rsplit('.', 1)[-1].lower() in FILE_ENDINGS
+
+
+def _ipv6_part(s: str) -> Tuple[Optional[str], str]:
+    """(address, what follows it) of a run of hex digits and colons: the address
+    may be followed by a colon or a port. (None, s) for a time or a MAC."""
+    if _valid_ip(s):
+        return s, ''
+    head, _, tail = s.rpartition(':')
+    if head and _valid_ip(head) and (not tail or tail.isdigit()):
+        return head, ':' + tail
+    return None, s
+
+
+def _scrub_media(line: str) -> str:
+    """File paths and tags name what is in someone's library."""
+    line = MEDIA_TAG.sub(r'\1<x>', line[:LINE_MAX])
+    return MEDIA_PATH.sub(lambda m: m.group(0) if 'transcod' in m.group(0).lower() or m.group(0).lower().startswith('//')
+                          else f'<path>.{m.group(1)}', line)
 
 
 def _ago_text(seconds: float) -> str:
@@ -1133,7 +1220,7 @@ def _ago_text(seconds: float) -> str:
 
 def _is_version(s: str, pos: int) -> bool:
     """'Emby Server version: 4.9.1.80', 'Roku SG 4.1.80', 'Unix 6.6.68.0' are versions, not IPs."""
-    return bool(re.search(r'(?i)(version|ver|v|unix|windows|linux|build|app [\w ]+)["\':=\s]*$',
+    return bool(re.search(r'(?i)(?:\b(?:version|ver|v|unix|windows|linux|build)|\bapp (?:(?!(?:from|at|on|to)\b)\w+ )*)["\':=\s]*$',
                           s[max(0, pos - 40):pos]))
 
 
@@ -1253,7 +1340,7 @@ def emby_extract(lines: Iterable[str], start: str, end: str, channels: Set[str],
             out.append(f'    (same error report as at {seen_errors[key]})')
             return
         seen_errors[key] = at
-        out.extend('    ' + red.text(b) for b in body)
+        out.extend('    ' + red.text(_scrub_media(b)) for b in body)
 
     for raw in lines:
         raw = raw.rstrip('\n')
@@ -1291,7 +1378,7 @@ def emby_extract(lines: Iterable[str], start: str, end: str, channels: Set[str],
             dropped[comp] += 1
             continue
         line = _scrub_names(line, channels, red)
-        out.append(f'{ts} {level} {comp}: {red.text(line)}')
+        out.append(f'{ts} {level} {comp}: {red.text(_scrub_media(line))}')
     flush()
     return out, dropped
 
@@ -1508,6 +1595,14 @@ def device_type(device, client=None) -> str:
 
 def _scrub_proxy_names(line: str, red: Redactor) -> str:
     """The proxy's own [DISCOVERED] lines name the device and the user."""
+    if '[AUTH]' in line:            # every name is quoted, of people since removed too
+        return re.sub(r"'([^']{1,254})'", lambda m: f"'{red.pseudo('login', m.group(1))}'", line)
+    if '[TEST]' in line or '[VIDEO]' in line or '[END-NOW]' in line:
+        def who(m):
+            return m.group(1) + (m.group(2) if m.group(2) in ('admin', 'an', 'the') else red.pseudo('login', m.group(2))) + m.group(3)
+        line = re.sub(r"( test started by )(\S+)( on \d+ accounts)", who, line)
+        line = re.sub(r"(\[VIDEO\] )(\S+)( uploaded a )", who, line)
+        return re.sub(r"(\bby ')([^']+)(')", who, line)
     return re.sub(r"(\[DISCOVERED\] '.*?' playing on )(.+?)( \()(.+?)(\) from )",
                   lambda m: (m.group(1) + red.pseudo('device', m.group(2)) + m.group(3)
                              + red.pseudo('user', m.group(4)) + m.group(5)), line)
@@ -1515,7 +1610,7 @@ def _scrub_proxy_names(line: str, red: Redactor) -> str:
 
 def _scrub_names(line: str, channels: Set[str], red: Redactor) -> str:
     """Names Emby does not mark: users, devices, titles. Replaced even if unknown."""
-    line = re.sub(r'(User policy for )(.+?)(\. )', lambda m: m.group(1) + red.pseudo('user', m.group(2)) + m.group(3), line)
+    line = re.sub(r'(User policy for )(.+?)(\. Enable|\. (?!.*\. Enable))', lambda m: m.group(1) + red.pseudo('user', m.group(2)) + m.group(3), line)
     def dev(m):
         return m.group(1) + red.pseudo('device', m.group(2)) + m.group(3)
     line = re.sub(r'( on )(.+?)( playing )', dev, line)
@@ -1624,7 +1719,7 @@ def ffmpeg_extract(text: str, red: Redactor, head: int = 80,
                 r'Stream #|Input #|Output #|Duration|Error|error|Warn|warn|fail|Invalid|corrupt|'
                 r'non-monoton|discontinu|exit|Exiting|Conversion failed|bitrate|Reconfiguring', l):
             flush()
-            out.append(red.text(l))
+            out.append(red.text(_scrub_media(l)))
     flush()
     return out
 
@@ -1941,7 +2036,7 @@ class ProblemScan:
     _KEYS = ('[HOLD]', '[BACKOFF]', '[SERVE]', '[CHANNEL-', '[PROVIDER-DOWN]', '[FAILOVER]',
              '[ROTATE]', '[REFRESH]', '[STARVE]', '[EMBY-KILL]', '[SEGMENT]', '[ZOMBIE]', "Stream '")
     _LINE = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ - (\w+) - (.*)')
-    _CHANNEL = re.compile(r"'([^']{1,120})'")
+    _CHANNEL = re.compile(r"'(.{1,120}?)'(?=[\s:,.)]|$)")      # 'Women's Sports HD' is one name
 
     @classmethod
     def classify(cls, line: str) -> Optional[dict]:
@@ -1988,6 +2083,8 @@ class ProviderCodeStats:
     DOMINANT = 0.7       # share of events that must agree
     ATTENTION_MIN = 3    # unlisted codes seen this often in 7 days get a dashboard notice
     SAVE_EVERY = 60
+    KEEP_DAYS = 30       # an answer not seen for this long is forgotten
+    MAX_CODES = 200      # and only this many are kept, newest first
     REPEAT = 10          # the same code from the same account this soon is one incident
 
     def __init__(self, path: Optional[str] = 'provider_codes.json'):
@@ -2006,12 +2103,13 @@ class ProviderCodeStats:
     # -- keys ---------------------------------------------------------------
     @staticmethod
     def _body_key(body: str) -> Tuple[str, str]:
-        text = re.sub(r'(?is)<(script|style)\b.*?</\1>', ' ', body or '')
-        text = ' '.join(re.sub(r'<[^>]*>', ' ', text).split())
+        text = page_text(body)
+        if text == '(empty response)':
+            return 'body:(empty)', text
         masked = re.sub(r'https?://\S+', '[link]', text)
-        sample = masked[:120]
-        norm = re.sub(r'\d+', '#', masked.lower())[:80].strip()
-        return f"body:{norm or '(empty)'}", sample or '(empty response)'
+        # Numbers and request ids differ on every page: they make no new entry.
+        norm = re.sub(r'\b(?=[a-f]*\d)[0-9a-f]{8,}\b|\d+', '#', masked.lower())[:80].strip()
+        return f"body:{norm}", masked[:120]
 
     # -- recording ----------------------------------------------------------
     def record_fail(self, status: int, account: str, body: Optional[str] = None,
@@ -2075,6 +2173,13 @@ class ProviderCodeStats:
             # .get: an older or hand-edited provider_codes.json may lack a counter.
             verdict = 'widespread' if len(others) >= 2 else 'isolated' if not others and others_ok else 'unclear'
             agg[verdict] = agg.get(verdict, 0) + 1
+            self.dirty = True
+        old = {k for k, a in self.codes.items() if now - a.get('last', now) > self.KEEP_DAYS * 86400}
+        if len(self.codes) - len(old) > self.MAX_CODES:
+            by_age = sorted((k for k in self.codes if k not in old), key=lambda k: self.codes[k].get('last', 0))
+            old.update(by_age[:-self.MAX_CODES])
+        for k in old:
+            del self.codes[k]
             self.dirty = True
         keep = now - (self.WINDOW + self.BURST) * 2
         self.last_hit = {k: v for k, v in self.last_hit.items() if v >= keep}
@@ -2240,7 +2345,10 @@ class ProviderCodeStats:
                 data = json.load(f)
             if not isinstance(data, dict) or not isinstance(data.get('codes', {}), dict):
                 raise ValueError('not a provider code history')
-            self.codes = {k: v for k, v in data.get('codes', {}).items() if isinstance(v, dict)}
+            blank = {'sample': None, 'count': 0, 'isolated': 0, 'widespread': 0, 'unclear': 0,
+                     'first': time.time(), 'last': time.time()}
+            self.codes = {k: {**blank, 'accounts': {}, 'days': {}, **v} for k, v in data.get('codes', {}).items()
+                          if isinstance(v, dict) and isinstance(v.get('status'), int)}
             self.since = data.get('since')
             seen = data.get('hints_dismissed')
             self.hints_dismissed = ({k for k in seen if isinstance(k, str) and k in self.DEFAULT_HINTS}
@@ -2630,7 +2738,7 @@ SETTINGS = (
 _SETTINGS_BY_KEY = {s.key: s for s in SETTINGS}
 
 # Release version. Bump it with every image you publish and add a CHANGELOG.md entry.
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.1.1'
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -3017,6 +3125,12 @@ def _from_local(wall: datetime) -> datetime:
     if tz is None:
         return wall.astimezone(timezone.utc)      # naive = this machine's local time
     return wall.replace(tzinfo=tz).astimezone(timezone.utc)
+
+
+def _shown_iso(t: datetime) -> str:
+    """A time for the dashboard, with this server's offset: the browser may be in
+    another time zone. A naive time is local, as the log writes it."""
+    return (_from_local(t) if t.tzinfo is None else t).astimezone(_local_tz()).replace(microsecond=0).isoformat()
 
 
 def _parse_saved(text: str) -> datetime:
@@ -3642,6 +3756,10 @@ async def _run_ffmpeg(args: List[str], timeout: float) -> Tuple[int, str]:
         proc.kill()
         await proc.wait()
         raise VideoError('Converting the video took too long')
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
     return proc.returncode, err.decode('utf-8', 'replace')
 
 
@@ -3928,6 +4046,9 @@ class SourceStatus:
         # NEW provider connection (Emby spawns a fresh ffmpeg per live stream), so a
         # source that was just used may still be counted as occupied provider-side.
         self.last_assigned: Optional[datetime] = None
+        # The channel checking this account before moving to it. The check takes
+        # several awaits, and nothing else may take the account meanwhile.
+        self.reserved_by: Optional[object] = None
     
     def mark_assigned(self):
         """Record that this source was just handed out."""
@@ -4036,7 +4157,11 @@ class SourceStatus:
     
     def is_available(self) -> bool:
         """Check if source is available"""
-        return not self.marked_unavailable and len(self.active_streams) == 0
+        return not self.marked_unavailable and self.is_free()
+
+    def is_free(self) -> bool:
+        """No stream on it, and no channel about to move to it."""
+        return len(self.active_streams) == 0 and self.reserved_by is None
     
     def reset(self):
         """Reset source for nightly restart"""
@@ -4225,6 +4350,10 @@ class AuthStore:
         self.path = path
         self.data = self._empty()
         self._mtime = None
+        # The file is there but can't be read, and there is no good copy: nobody
+        # can sign in, first-time setup stays shut and nothing is written.
+        self.broken = False
+        self._read_ok = False
         self.load()
 
     @staticmethod
@@ -4235,22 +4364,56 @@ class AuthStore:
         try:
             mtime = os.stat(self.path).st_mtime_ns
         except FileNotFoundError:
-            self.data, self._mtime = self._empty(), None
+            self.data, self._mtime, self.broken = self._empty(), None, False
             return
         try:
-            with open(self.path, encoding='utf-8') as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not isinstance(data.get('users'), list):
-                raise ValueError('not an auth file')
+            data = self._read(self.path)
         except Exception as e:
-            # A damaged file must not silently become "no users" (which would
-            # reopen first-time setup), so keep what is in memory.
-            logger.error(f"[AUTH] could not read {os.path.basename(self.path)}: {_err(e)} - keeping the accounts already loaded")
-            self._mtime = mtime
+            self._load_failed(e, mtime)
             return
+        self.data, self._mtime = data, mtime
+        self._read_ok, self.broken = True, False
+
+    @staticmethod
+    def _read(path: str) -> dict:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get('users'), list):
+            raise ValueError('not an auth file')
         data.setdefault('sessions', {})
         data.setdefault('stream_key', '')
-        self.data, self._mtime = data, mtime
+        return data
+
+    def _load_failed(self, e: Exception, mtime: int):
+        """A damaged file must not become "no users": that would reopen first-time
+        setup, and the next save would replace every account with nothing."""
+        name = os.path.basename(self.path)
+        self._mtime = mtime
+        if self._read_ok:
+            logger.error(f"[AUTH] could not read {name}: {_err(e)} - keeping the accounts already loaded")
+            return
+        if isinstance(e, OSError):
+            # Not damaged, only out of reach (permissions, a share that is away).
+            self.broken, self._mtime = True, None
+            logger.error(f"[AUTH] could not open {name}: {_err(e)} - nobody can sign in until it can be read")
+            return
+        kept = f"{self.path}.damaged-{int(time.time())}"
+        try:
+            shutil.copy2(self.path, kept)
+        except OSError:
+            kept = ''
+        note = f" The damaged file is kept as {os.path.basename(kept)}." if kept else ''
+        try:
+            self.data = self._read(self.path + '.bak')
+        except Exception:
+            self.broken = True
+            logger.error(f"[AUTH] {name} is damaged ({_err(e)}) and there is no good copy of it, so nobody can sign in."
+                         f"{note} Put back {name} from a backup, or delete it and restart to set up sign-in again.")
+            return
+        self._read_ok, self.broken = True, False
+        logger.error(f"[AUTH] {name} is damaged ({_err(e)}) - using the last good copy, {name}.bak "
+                     f"({len(self.users)} user{'s' if len(self.users) != 1 else ''}).{note}")
+        self.save()
 
     def maybe_reload(self):
         try:
@@ -4259,22 +4422,39 @@ class AuthStore:
             mtime = None
         if mtime != self._mtime:
             self.load()
+            if self.broken:
+                return
             logger.info(f"[AUTH] {os.path.basename(self.path)} changed on disk - reloaded "
                         f"({len(self.users)} user{'s' if len(self.users) != 1 else ''})")
 
     def save(self):
+        if self.broken:
+            return          # never write over accounts that could not be read
         now = time.time()
         self.data['sessions'] = {h: s for h, s in self.data['sessions'].items() if s.get('expires', 0) > now}
-        tmp = self.path + '.tmp'
+        text = json.dumps(self.data, indent=1)
+        self._write(self.path, text)
+        self._mtime = os.stat(self.path).st_mtime_ns
+        self._read_ok = True
+        # The same again as a spare, for the day a power cut damages the first.
+        try:
+            self._write(self.path + '.bak', text)
+        except OSError as e:
+            logger.warning(f"[AUTH] could not save {os.path.basename(self.path)}.bak: {_err(e)}")
+
+    @staticmethod
+    def _write(path: str, text: str):
+        tmp = path + '.tmp'
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(self.data, f, indent=1)
-        os.replace(tmp, self.path)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
         try:
-            os.chmod(self.path, 0o600)
+            os.chmod(path, 0o600)
         except OSError:
             pass
-        self._mtime = os.stat(self.path).st_mtime_ns
 
     # users
     @property
@@ -4845,6 +5025,8 @@ class AuthMixin:
 
     def _ensure_setup_code(self) -> Optional[str]:
         """While nobody can sign in, a one-time code in the data folder unlocks first-time setup."""
+        if self.auth.broken:
+            return None
         if self.auth.users:
             self._remove_setup_code()
             return None
@@ -4895,10 +5077,14 @@ class AuthMixin:
         peer = self.get_client_ip(request)
         if not self._peer_trusted(request):
             return peer
-        hops = [h.strip() for h in request.headers.get('X-Forwarded-For', '').split(',') if h.strip()]
+        # Some proxies add a header line of their own after the visitor's: read them all.
+        lines = (request.headers.getall('X-Forwarded-For', []) if hasattr(request.headers, 'getall')
+                 else [request.headers.get('X-Forwarded-For', '')])
+        hops = [h.strip() for h in ','.join(lines).split(',') if h.strip()]
         for hop in reversed(hops):
             try:
-                ip = ipaddress.ip_address(_strip_port(hop))
+                # Without a zone (fe80::1%...): that part is free text.
+                ip = ipaddress.ip_address(_strip_port(hop).split('%')[0])
             except ValueError:
                 break
             if not any(ip in n for n in self._trusted_nets):
@@ -4974,6 +5160,8 @@ class AuthMixin:
             return 'signed'
         return 'session'
 
+    BODY_WAIT_SECONDS = 15
+
     def _auth_middleware(self):
         @web.middleware
         async def guard(request: web.Request, handler):
@@ -4985,7 +5173,12 @@ class AuthMixin:
             kind = self._route_kind(path)
             if method == 'POST' and (path == '/api/auth/setup' or path.startswith('/api/users/')):
                 # One account change at a time, so the checks made before the
-                # (slow) password check still hold when the change is made.
+                # (slow) password check still hold when the change is made. The
+                # body is read first: a sender that stalls must not hold the lock.
+                try:
+                    await asyncio.wait_for(request.read(), self.BODY_WAIT_SECONDS)
+                except asyncio.TimeoutError:
+                    return web.json_response({'error': 'The request took too long to arrive'}, status=408)
                 async with self._users_lock:
                     return await self._guarded(request, handler, path, method, kind)
             return await self._guarded(request, handler, path, method, kind)
@@ -5120,7 +5313,7 @@ class AuthMixin:
 
     async def handle_auth_state(self, request: web.Request) -> web.Response:
         self.auth.maybe_reload()
-        state = {'login_required': self.login_required, 'setup_needed': self.login_required and not self.auth.users,
+        state = {'login_required': self.login_required, 'setup_needed': self.login_required and not self.auth.users and not self.auth.broken,
                  'signed_in': False, 'user': None, 'enroll': False, 'require_2fa': self.sec_require_2fa == 1,
                  'two_step_policy': self.sec_require_2fa,
                  'public_mode': bool(self.sec_public_mode), 'host_reset': bool(self.sec_host_reset),
@@ -5134,8 +5327,16 @@ class AuthMixin:
             state['version'] = APP_VERSION      # not shown to visitors who haven't signed in
         return web.json_response(state, headers={'Cache-Control': 'no-store'})
 
+    def _auth_broken(self) -> Optional[web.Response]:
+        if not self.auth.broken:
+            return None
+        return web.json_response({'error': f"The accounts file ({self.AUTH_FILE}) can't be read, so nobody can sign in. "
+                                           f"The app's log says what to do."}, status=503)
+
     async def handle_auth_setup(self, request: web.Request) -> web.Response:
         self.auth.maybe_reload()
+        if self.auth.broken:
+            return self._auth_broken()
         if self.auth.users:
             return web.json_response({'error': 'Setup is already done. Sign in instead.'}, status=409)
         ip = self._client_ip(request)
@@ -5288,6 +5489,12 @@ class AuthMixin:
         except FileNotFoundError:
             pass
 
+    def _drop_reset_codes(self, user: dict):
+        """A code asked for earlier must not get past a new password or a closed account."""
+        if user.pop('reset', None):
+            self._remove_reset_file()
+        user.pop('reset_mail', None)
+
     async def handle_forgot(self, request: web.Request) -> web.Response:
         if not self.login_required:
             return web.json_response({'error': 'Sign-in is turned off in Settings'}, status=409)
@@ -5409,7 +5616,8 @@ class AuthMixin:
             user.update(totp='', totp_pending='', totp_last=0, recovery=[],
                         must_enroll=bool(had_two_step or user.get('must_enroll')))
         self.auth.end_sessions(user['name'])
-        token, _ = self.auth.new_session(user, False)
+        token, made = self.auth.new_session(user, False)
+        made['by_code'] = True          # nobody knows the password it replaces
         self.auth.save()
         self.login_throttle.clear(*keys)
         if label == 'server':
@@ -5428,6 +5636,8 @@ class AuthMixin:
 
     async def handle_auth_login(self, request: web.Request) -> web.Response:
         self.auth.maybe_reload()
+        if self.auth.broken:
+            return self._auth_broken()
         body = await self._json_body(request)
         name = str(body.get('name') or '').strip()[:254]
         ip = self._client_ip(request)
@@ -5447,7 +5657,13 @@ class AuthMixin:
             self.login_throttle.end(*keys)
 
     async def _login_checked(self, request, body, user, keys, ip) -> web.Response:
-        ok = await self._check_password(body.get('password'), user['pw'] if user else None)
+        checked = user['pw'] if user else None
+        ok = await self._check_password(body.get('password'), checked)
+        if ok and user:
+            # The check takes a moment, and the password may have been changed
+            # meanwhile: what was right then no longer signs anyone in.
+            user = self.auth.user(user['name'])
+            ok = bool(user) and user['pw'] == checked
         if not ok or not user:
             self._login_failed(keys, ip, user, 'wrong password' if user else None)
             return web.json_response({'error': 'Wrong name or password'}, status=401)
@@ -5551,9 +5767,10 @@ class AuthMixin:
         self.login_throttle.clear(*keys)            # a right answer clears earlier typos, as sign-in does
         return None
 
-    async def _confirm_password(self, request, body) -> Optional[web.Response]:
+    async def _confirm_password(self, request, body, clear: bool = True) -> Optional[web.Response]:
         """The current password, under the same lockout as signing in: a stolen
-        session cookie must not be a way to guess it."""
+        session cookie must not be a way to guess it. clear=False when a two-step
+        code is still to be checked: only both together clear the wrong tries."""
         user = request['user']
         ip = self._client_ip(request)
         keys = (f"user:{user['name'].lower()}", f'ip:{ip}')
@@ -5570,7 +5787,8 @@ class AuthMixin:
                                          status=403)
         finally:
             self.login_throttle.end(*keys)
-        self.login_throttle.clear(*keys)    # as sign-in does
+        if clear:
+            self.login_throttle.clear(*keys)    # as sign-in does
         return None
 
     async def handle_auth_password(self, request: web.Request) -> web.Response:
@@ -5579,7 +5797,7 @@ class AuthMixin:
         _, _, s = self._session(request)
         # Replacing a temporary password right after signing in with it needs
         # no retyping; any other change proves the current password.
-        fresh_temp = user.get('pw_temp') and s and time.time() - s.get('created', 0) < 600
+        fresh_temp = user.get('pw_temp') and s and (s.get('by_code') or time.time() - s.get('created', 0) < 600)
         if not fresh_temp:
             refused = await self._confirm_password(request, body)
             if refused:
@@ -5593,6 +5811,7 @@ class AuthMixin:
         was_temp = bool(user.get('pw_temp'))
         user['pw'] = await self._hash(body['new_password'])
         user['pw_temp'] = False
+        self._drop_reset_codes(user)
         if not was_temp:
             self._notify(user, 'Your M3U Stream Manager password changed',
                          f"The password for '{user['name']}' was changed from {self._client_ip(request)}.")
@@ -5669,9 +5888,13 @@ class AuthMixin:
                                      status=400)
         codes, hashes = new_recovery_codes()
         user.update(totp=pending, totp_pending='', totp_last=step, recovery=hashes, must_enroll=False)
+        # Anywhere else signed in got there with the password alone.
+        h, _, _ = self._session(request)
+        ended = self.auth.end_sessions(user['name'], keep=h)
         self.auth.save()
-        logger.info(f"[AUTH] '{user['name']}' turned on two-step sign-in")
-        return web.json_response({'ok': True, 'recovery_codes': codes}, headers={'Cache-Control': 'no-store'})
+        logger.info(f"[AUTH] '{user['name']}' turned on two-step sign-in"
+                    + (f"; {ended} other sign-in{'s' if ended != 1 else ''} ended" if ended else ''))
+        return web.json_response({'ok': True, 'recovery_codes': codes, 'ended': ended}, headers={'Cache-Control': 'no-store'})
 
     async def _confirm_code(self, user, body) -> bool:
         step = totp_match(user.get('totp'), body.get('code'), user.get('totp_last', 0))
@@ -5685,11 +5908,15 @@ class AuthMixin:
         if self._two_step_required(user):
             return web.json_response({'error': self._two_step_reason(user)}, status=409)
         body = await self._json_body(request)
-        refused = await self._confirm_password(request, body)
+        refused = await self._confirm_password(request, body, clear=False)
         if refused:
             return refused
+        ip = self._client_ip(request)
+        keys = (f"user:{user['name'].lower()}", f'ip:{ip}')
         if not await self._confirm_code(user, body):
+            self._login_failed(keys, ip, user, 'wrong two-step code turning two-step off')
             return web.json_response({'error': 'That code is not right', 'field': 'code'}, status=400)
+        self.login_throttle.clear(*keys)
         user.update(totp='', totp_pending='', totp_last=0, recovery=[])
         self.auth.save()
         logger.info(f"[AUTH] '{user['name']}' turned off two-step sign-in")
@@ -5877,6 +6104,7 @@ class AuthMixin:
             notes.append('turned off their two-step sign-in')
         if not notes:
             return web.json_response({'ok': True, 'user': self._user_view(u)})
+        self._drop_reset_codes(u)
         self.auth.save()
         logger.info(f"[AUTH] '{me['name']}' changed '{u['name']}': {', '.join(notes)}")
         told = [n for n in notes if 'password' in n or 'two-step' in n]
@@ -5973,6 +6201,10 @@ def reset_login_cli(name: str, auth_file: str = AuthMixin.AUTH_FILE) -> int:
     logged. With no users at all, creates NAME as the first admin.
     """
     store = AuthStore(auth_file)
+    if store.broken:
+        print(f"{auth_file} can't be read and there is no good copy of it. Put it back from a backup, or delete it "
+              f"and restart the app to set up sign-in again. Nothing was changed.")
+        return 3
     password = '-'.join(''.join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(4)) for _ in range(4))
     u = store.user(name)
     if not u:
@@ -5992,6 +6224,7 @@ def reset_login_cli(name: str, auth_file: str = AuthMixin.AUTH_FILE) -> int:
         what = 'reset'
     store.save()
     _match_owner(auth_file)
+    _match_owner(auth_file + '.bak')
     print(f"Sign-in for '{u['name']}' {what}. Temporary password: {password}")
     print("Sign in with it. You will be asked to choose your own password"
           + (", then to set up two-step sign-in again." if u.get('must_enroll') else
@@ -6087,12 +6320,14 @@ class M3UHLSRedirectProxy(AuthMixin):
         self._segment_verdicts: Dict[str, Tuple[Optional[int], datetime]] = {}
         # Why the last playlist fetch of a URL got no HTTP answer (status 0).
         self._fetch_errors: Dict[str, str] = {}
+        self._edge_hosts: 'OrderedDict[str, None]' = OrderedDict()   # servers the provider sent us on to
         # channel -> (relabel its audio?, when decided). See FailoverTuning.audio_fix.
         self._audio_fix: Dict[str, Tuple[bool, datetime]] = {}
         self._audio_fix_key = os.urandom(16)
         self._next_gen = 1                       # feed generations (smooth_timestamps)
         self.bridge_cards: 'OrderedDict[str, Optional[LoopVideo]]' = OrderedDict()   # reconnecting cards by format
         self._bridge_builds: Dict[str, asyncio.Task] = {}
+        self._background: Set[asyncio.Task] = set()           # see _spawn
         self.card_formats: Dict[str, 'CardFormat'] = {}      # every channel format seen, by key
         self._card_gen = 0                                    # bumped when the card video changes
         self._audio_fix_warned = 0.0
@@ -6173,7 +6408,8 @@ class M3UHLSRedirectProxy(AuthMixin):
         # Emby session cache: stream_key -> session_info
         # Used to match our streams with actual Emby sessions
         self.emby_sessions: Dict[str, dict] = {}
-        self.emby_sessions_time: Optional[datetime] = None
+        self.emby_sessions_time: Optional[datetime] = None      # its last good answer
+        self._emby_since: Optional[datetime] = None             # answering without a break since
         
         # Outage videos: the defaults ship next to the app, custom ones live
         # in the data folder (videos/custom/<kind>/).
@@ -6252,7 +6488,7 @@ class M3UHLSRedirectProxy(AuthMixin):
     def _load_sources(self):
         """Load sources from config"""
         sources_dict = {}
-        for key in self.config['sources']:
+        for key in (self.config['sources'] if self.config.has_section('sources') else ()):
             if key.endswith('_url'):
                 source_name = key[:-4]
                 url = self.config['sources'][key]
@@ -6268,18 +6504,26 @@ class M3UHLSRedirectProxy(AuthMixin):
         """Generate consistent stream key from client IP and channel name"""
         return f"{client_ip}:{channel_name}"
     
-    async def test_channel_health(self, channel_name: str) -> bool:
+    async def test_channel_health(self, channel_name: str) -> Optional[bool]:
         """
         Test if a channel is available at the provider level.
-        Returns True if channel appears to be working, False if down.
+        Returns True if channel appears to be working, False if down, and None
+        when every account is carrying a stream: most accounts allow one
+        connection, so a check there could cut off whoever is watching.
         """
         # Rotate which account does the probing. Always using source 1 meant a
         # channel refused on that one account could never test healthy again,
         # however well the other eleven were serving it.
         if not self.sources:
             return False
-        self.health_check_index = (getattr(self, 'health_check_index', -1) + 1) % len(self.sources)
-        source = self.sources[self.health_check_index]
+        for _ in range(len(self.sources)):
+            self.health_check_index = (getattr(self, 'health_check_index', -1) + 1) % len(self.sources)
+            source = self.sources[self.health_check_index]
+            if not self._source_in_use(source):
+                break
+        else:
+            logger.debug(f"Health check: '{channel_name}' - every account is in use, not checked")
+            return None
         
         try:
             # Fetch fresh URL from M3U
@@ -6496,14 +6740,14 @@ class M3UHLSRedirectProxy(AuthMixin):
         
         # Third pass: any unmarked, non-excluded source with no streams
         for source in self.sources:
-            if not source.marked_unavailable and len(source.active_streams) == 0:
+            if source.is_available():
                 if source.priority not in exclude_priorities:
                     source.mark_assigned()
                     return source
         
         # Fourth pass: least-used marked source (excluding failed ones)
         marked = [s for s in self.sources 
-                  if s.marked_unavailable and len(s.active_streams) == 0
+                  if s.marked_unavailable and s.is_free()
                   and s.priority not in exclude_priorities]
         if marked:
             source = min(marked, key=lambda s: s.total_watch_time.total_seconds())
@@ -6560,7 +6804,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             if is_local_file:
                 # Read local file
                 try:
-                    with open(url, 'r', encoding='utf-8') as f:
+                    with open(url, 'r', encoding='utf-8', errors='replace') as f:
                         content = f.read()
                     logger.debug(f"Read {len(content)} bytes from local file: {url}")
                     return content
@@ -6580,9 +6824,9 @@ class M3UHLSRedirectProxy(AuthMixin):
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.get(url, headers=headers) as response:
                         if response.status == 200:
-                            return await response.text()
+                            return await response.text(errors='replace')
                         else:
-                            logger.error(f"HTTP {response.status} fetching M3U from {mask_credentials(url) or url}")
+                            logger.error(f"HTTP {response.status} fetching M3U from {source_log_label(url)}")
                             return None
         except Exception as e:
             logger.error(f"Error fetching M3U: {_err(e)}")
@@ -6712,11 +6956,13 @@ class M3UHLSRedirectProxy(AuthMixin):
     async def fetch_fresh_channel_url(self, channel_name: str, source: SourceStatus) -> Optional[str]:
         """Fetch a fresh URL for the channel from specific source"""
         content = await self.fetch_m3u_content(source.url)
-        if content:
-            channels = self.parse_m3u_channels(content)
+        channels = self.parse_m3u_channels(content) if content else {}
+        if channels:
             self.channel_cache[source.priority] = channels
             return channels.get(channel_name)
-        return None
+        # The list could not be read just now. The link from the last good one
+        # usually still works, so the channel need not fail with it.
+        return self.channel_cache.get(source.priority, {}).get(channel_name)
     
     # ------------------------------------------------------------------
     # Proxy-served playlists
@@ -7109,6 +7355,11 @@ class M3UHLSRedirectProxy(AuthMixin):
         body, so every caller treats it exactly like a refused playlist.
         Pass the account to have the outcome counted for Provider responses.
         """
+        host = urllib.parse.urlsplit(edge_url).hostname
+        if host and host not in self._edge_hosts:     # an export must recognise it
+            self._edge_hosts[host] = None
+            while len(self._edge_hosts) > 100:
+                self._edge_hosts.popitem(last=False)
         status, body = await self._fetch_playlist_raw(edge_url)
         if FailoverTuning.segment_probe and self._is_playlist_ok(status, body):
             refused = await self._probe_segments(edge_url, body, channel)
@@ -7735,7 +7986,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         if (FailoverTuning.hold_card and not g.get('bridge') and serve.card_key is None
                 and not serve.card_probe):
             serve.card_probe = True
-            asyncio.create_task(self._prepare_card(serve, data))
+            self._spawn(self._prepare_card(serve, data))
         loop = asyncio.get_running_loop()
         first, last, step = await loop.run_in_executor(None, TsTime.scan, data)
         if first is None:
@@ -8015,6 +8266,25 @@ class M3UHLSRedirectProxy(AuthMixin):
         return None
     
     # --- The reconnecting card (hold_card) -------------------------------------
+    def _spawn(self, coro) -> asyncio.Task:
+        """Start background work the app keeps hold of, so shutdown can end it."""
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    async def stop_background(self, timeout: float = 3):
+        """
+        End everything _spawn started, before the event loop closes. The loop
+        cancels every task at once, its own included, and one that is just then
+        starting ffmpeg never finishes: the app would hang instead of exiting.
+        """
+        tasks = [t for t in self._background if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=timeout)
+
     async def _prepare_card(self, serve: ChannelServe, data: bytes):
         """Read a channel's format from its first segment and have a card made
         to match it, in the background, so it is ready before any hold."""
@@ -8063,7 +8333,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             while len(self.bridge_cards) > ProxyBridge.CACHE:
                 self.bridge_cards.popitem(last=False)
             self._bridge_builds.pop(fmt.key, None)
-        self._bridge_builds[fmt.key] = asyncio.create_task(build())
+        self._bridge_builds[fmt.key] = self._spawn(build())
 
     def _remake_cards(self):
         """The card video changed: make every channel format's card again from
@@ -8233,33 +8503,45 @@ class M3UHLSRedirectProxy(AuthMixin):
             if self._in_portal_backoff():
                 return None
             cand = self._get_next_available_source(exclude_priorities=tried)
-            if cand is None:
-                return None
+            if cand is None or cand.priority in tried:
+                return None             # nothing left that was not asked already
             tried.add(cand.priority)
-            edge = await self._resolve_edge_url(serve.channel_name, cand, serve)
-            if not edge:
-                continue
-            status, body = await self._fetch_playlist(edge, cand, serve.channel_name)
-            if not self._is_playlist_ok(status, body):
-                meaning = self._classify_fetch(status, body)
-                if meaning == 'rate_limit':
-                    # Every other account shares our IP: asking them is more of
-                    # what the provider just told us to stop.
-                    self._record_portal_failure(cand.priority, rate_limited=True, status=status)
-                    return None
-                if meaning not in ('hang', 'provider_error'):
-                    self._record_edge_refusal(cand.priority, serve.channel_name, status)
-                logger.info(f"[SERVE] '{serve.channel_name}' candidate source "
-                           f"{cand.priority} {'returned ' if status else 'got '}"
-                           f"{self._fetch_outcome(status, edge)} - trying next")
-                continue
-            self.edge_refusals.clear()
-            self._rotate_serve_source(serve, new=cand)
-            serve.edge_url = edge
-            rewritten = await self._rewrite_for(serve, body, edge)
-            serve.record_good(rewritten)
-            return rewritten
+            cand.reserved_by = serve
+            try:
+                body = await self._try_candidate(serve, cand)
+            finally:
+                if cand.reserved_by is serve:
+                    cand.reserved_by = None
+            if body is not None:
+                return body
         return None
+
+    async def _try_candidate(self, serve: ChannelServe, cand: SourceStatus) -> Optional[str]:
+        """Ask one account for the channel and move to it if it answers with a playlist."""
+        edge = await self._resolve_edge_url(serve.channel_name, cand, serve)
+        if not edge:
+            return None
+        status, body = await self._fetch_playlist(edge, cand, serve.channel_name)
+        if not self._is_playlist_ok(status, body):
+            meaning = self._classify_fetch(status, body)
+            if meaning == 'rate_limit':
+                # Every other account shares our IP: asking them is more of
+                # what the provider just told us to stop.
+                self._record_portal_failure(cand.priority, rate_limited=True, status=status)
+                return None
+            if meaning not in ('hang', 'provider_error'):
+                self._record_edge_refusal(cand.priority, serve.channel_name, status)
+            logger.info(f"[SERVE] '{serve.channel_name}' candidate source "
+                       f"{cand.priority} {'returned ' if status else 'got '}"
+                       f"{self._fetch_outcome(status, edge)} - trying next")
+            return None
+        self.edge_refusals.clear()
+        if self._rotate_serve_source(serve, new=cand) is None:
+            return None                 # ended while it was being checked
+        serve.edge_url = edge
+        rewritten = await self._rewrite_for(serve, body, edge)
+        serve.record_good(rewritten)
+        return rewritten
     
     async def _try_switch_source(self, serve: ChannelServe, reason: str,
                                  tag: str) -> Optional[str]:
@@ -8292,18 +8574,24 @@ class M3UHLSRedirectProxy(AuthMixin):
         if candidate is None:
             return None
         
-        edge = await self._resolve_edge_url(serve.channel_name, candidate)
-        if edge:
-            status, body = await self._fetch_playlist(edge, candidate, serve.channel_name)
-            if not self._is_playlist_ok(status, body) and self._classify_fetch(status, body) == 'rate_limit':
-                self._record_portal_failure(candidate.priority, rate_limited=True, status=status)
-            if self._is_playlist_ok(status, body):
-                self._rotate_serve_source(serve, new=candidate, tag=tag)
-                serve.edge_url = edge
-                rewritten = await self._rewrite_for(serve, body, edge)
-                serve.record_good(rewritten)
-                logger.info(f"[{tag}] '{serve.channel_name}' reason: {reason}")
-                return rewritten
+        candidate.reserved_by = serve
+        try:
+            edge = await self._resolve_edge_url(serve.channel_name, candidate)
+            if edge:
+                status, body = await self._fetch_playlist(edge, candidate, serve.channel_name)
+                if not self._is_playlist_ok(status, body) and self._classify_fetch(status, body) == 'rate_limit':
+                    self._record_portal_failure(candidate.priority, rate_limited=True, status=status)
+                if self._is_playlist_ok(status, body):
+                    if self._rotate_serve_source(serve, new=candidate, tag=tag) is None:
+                        return None             # ended while it was being checked
+                    serve.edge_url = edge
+                    rewritten = await self._rewrite_for(serve, body, edge)
+                    serve.record_good(rewritten)
+                    logger.info(f"[{tag}] '{serve.channel_name}' reason: {reason}")
+                    return rewritten
+        finally:
+            if candidate.reserved_by is serve:
+                candidate.reserved_by = None
         
         logger.info(f"[{tag}] '{serve.channel_name}' wanted to move off source "
                    f"{serve.source.priority if serve.source else '?'} ({reason}) but "
@@ -8328,6 +8616,8 @@ class M3UHLSRedirectProxy(AuthMixin):
         age = (utcnow() - stream.last_emby_confirm).total_seconds()
         return age <= FailoverTuning.poll_interval * 3
     
+    START_WAIT_SECONDS = 20       # a second request waits this long for a channel that is starting
+
     async def _serve_channel_playlist(self, channel_name: str, request: web.Request,
                                       stream_key: str = '') -> web.Response:
         """Handle one playlist request with the proxy in the path."""
@@ -8355,16 +8645,22 @@ class M3UHLSRedirectProxy(AuthMixin):
             holding = True
         except asyncio.TimeoutError:
             holding = False
-            logger.info(f"[SERVE] '{channel_name}' another reload is still working - "
-                       f"serving the last good playlist rather than queueing")
+            if serve.last_good_body or serve.bridge is not None:
+                logger.info(f"[SERVE] '{channel_name}' another reload is still working - "
+                           f"serving the last good playlist rather than queueing")
+            else:
+                # Still starting: there is nothing to serve yet, so wait for
+                # the request that is bringing the channel up.
+                try:
+                    await asyncio.wait_for(serve.lock.acquire(), timeout=self.START_WAIT_SECONDS)
+                    holding = True
+                except asyncio.TimeoutError:
+                    pass
         try:
-            if not holding and serve.bridge is not None:
-                body = self._bridge_body(serve)
-            elif not holding:
-                body = (serve.last_good_body
-                        if serve.last_good_body
-                        and serve.stale_seconds() <= FailoverTuning.playlist_stale_seconds
-                        else None)
+            if not holding:
+                # The request holding the lock decides what this channel's state
+                # is; this one only passes on what there is.
+                body = (self._bridge_body(serve) if serve.bridge is not None else None) or serve.last_good_body
             elif (contended and serve.last_good_body
                     and serve.stale_seconds() <= FailoverTuning.request_coalesce_seconds):
                 body = serve.last_good_body
@@ -8420,6 +8716,13 @@ class M3UHLSRedirectProxy(AuthMixin):
                 content_type='application/vnd.apple.mpegurl',
                 headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
         
+        if not holding:
+            if body is None:
+                logger.info(f"[SERVE] '{channel_name}' is still starting - asking the player to try again")
+                return web.Response(text="Still starting - try again", status=503, headers={'Retry-After': '2'})
+            return web.Response(text=body, content_type='application/vnd.apple.mpegurl',
+                                headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
+
         # Did we get a FRESH playlist, or are we about to fall back to the last
         # good one? Serving a stale playlist is not evidence the channel is
         # healthy, and treating it as such reset the failure count so a dead
@@ -8542,7 +8845,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                         self.failed_sources.setdefault(channel_name, set()).add(
                             refuser.priority)
                     self._end_serve(channel_name)
-                    asyncio.create_task(self._kill_emby_transcode(
+                    self._spawn(self._kill_emby_transcode(
                         channel_name, 'refused by the provider'))
                     return web.Response(
                         text=self.ENDLIST_PLAYLIST,
@@ -8824,7 +9127,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                 logger.info(f"[PROVIDER-DOWN] '{channel_name}' marked down "
                            f"(for {down_duration:.0f} min) - ending the running ingest")
                 self._end_serve(channel_name)
-                asyncio.create_task(self._kill_emby_transcode(
+                self._spawn(self._kill_emby_transcode(
                     channel_name, 'channel marked down at the provider'))
                 return web.Response(
                     text=self.ENDLIST_PLAYLIST,
@@ -8874,7 +9177,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             # ingest reloads every ~10s, so ENDLIST fired ~20s after any start
             # that followed a cleanup, and could cut off a real viewer.
             prev = self.recent_cleanups.get(channel_name)
-            if prev and stream_key not in self.active_streams:
+            if prev and stream_key not in self.active_streams and self._emby_judges():
                 since_cleanup = (utcnow() - prev[0]).total_seconds()
                 if since_cleanup <= FailoverTuning.zombie_resurrect_window:
                     count = prev[1] + 1
@@ -9195,7 +9498,11 @@ class M3UHLSRedirectProxy(AuthMixin):
                     info = {**sess_info, 'channel_name': channel, 'end_id': self._viewer_end_id(key)}
                     self._apply_play_info(key, info)
                     self.emby_sessions[key] = info
-            self.emby_sessions_time = utcnow()
+            polled = utcnow()
+            if (self.emby_sessions_time is None or self._emby_since is None
+                    or (polled - self.emby_sessions_time).total_seconds() > self._emby_quiet_seconds()):
+                self._emby_since = polled
+            self.emby_sessions_time = polled
             self._play_info = {k: v for k, v in self._play_info.items() if k in self.emby_sessions}
             paused_ids = {s['end_id'] for s in self.emby_sessions.values() if s.get('is_paused')}
             self.ended_viewers = {k: t for k, t in self.ended_viewers.items() if k in paused_ids}
@@ -9832,6 +10139,30 @@ class M3UHLSRedirectProxy(AuthMixin):
             serve.last_request = None      # a resume must not look like starvation
             serve.idle = True
     
+    def _emby_judges(self) -> bool:
+        """
+        Can Emby's session list say that nobody is watching?
+
+        Only while it is answering, and has been for long enough that a stream
+        it does not list really is missing. With no media server set up, a wrong
+        key, a server that is not Emby, or one that is down or just restarted,
+        its silence says nothing: streams are then judged by the player's own
+        playlist reloads.
+        """
+        if not self.emby_api_key or self.emby_sessions_time is None or self._emby_since is None:
+            return False
+        now = utcnow()
+        return ((now - self.emby_sessions_time).total_seconds() <= self._emby_quiet_seconds()
+                and (now - self._emby_since).total_seconds() >= FailoverTuning.ghost_unconfirmed_timeout)
+
+    @staticmethod
+    def _emby_quiet_seconds() -> float:
+        """This long without a good answer and Emby counts as not answering."""
+        return max(30, FailoverTuning.poll_interval * 4)
+
+    def _ghost_reason(self, stream: ActiveStream) -> Optional[str]:
+        return stream.ghost_reason() if self._emby_judges() else None
+
     async def cleanup_stale_streams(self):
         """Remove streams that haven't been seen recently"""
         self._release_idle_serves()
@@ -9882,7 +10213,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             # never landed from one that played fine and ended; the old code
             # logged both as "never confirmed by Emby", which made healthy
             # multi-hour sessions look like failures in the log.
-            ghost_reason = stream.ghost_reason()
+            ghost_reason = self._ghost_reason(stream)
             if ghost_reason and stream.last_emby_confirm is None:
                 # A tune-in Emby has not confirmed yet may simply not have
                 # had video yet, because the proxy is still fighting for it:
@@ -10060,7 +10391,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         logger.info(f"Startup cache ready: {len(self.channel_list)} channels")
         
         app['periodic_task'] = asyncio.create_task(self.periodic_tasks(app))
-        app['video_import'] = asyncio.create_task(self._import_dropped_videos())
+        app['video_import'] = self._spawn(self._import_dropped_videos())
     
     async def cleanup_background_tasks(self, app):
         for name, save in (('viewing history', self.viewing.save),
@@ -10072,6 +10403,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                 logger.warning(f"Could not save {name} at shutdown: {_err(e)}")
         if self._outage_task is not None and not self._outage_task.done():
             self._outage_task.cancel()
+        await self.stop_background()
         app['periodic_task'].cancel()
         try:
             await app['periodic_task']
@@ -10118,8 +10450,8 @@ class M3UHLSRedirectProxy(AuthMixin):
                 'consecutive_missing': stream.consecutive_missing,
                 'retry_count': stream.retry_count,
                 'discovered': is_discovered,
-                'is_ghost': stream.is_ghost(),
-                'ghost_reason': stream.ghost_reason(),
+                'is_ghost': self._ghost_reason(stream) is not None,
+                'ghost_reason': self._ghost_reason(stream),
                 'failover_pending': stream.failover_pending,
                 'audio': self._audio_status(stream.channel_name),
                 'logo': self._has_logo(stream.channel_name),
@@ -10191,7 +10523,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             'marked_sources': sum(1 for s in self.sources if s.marked_unavailable),
             'problematic_sources': sum(1 for s in self.sources if s.has_source_problems()),
             'active_streams': len(self.active_streams),
-            'ghost_streams': sum(1 for s in self.active_streams.values() if s.is_ghost()),
+            'ghost_streams': sum(1 for s in self.active_streams.values() if self._ghost_reason(s)),
             'held_sources': sum(1 for s in self.active_streams.values() if s.failover_pending),
             'pending_retries': len(self.pending_retries),
             'cached_channels': len(self.channel_list),
@@ -10245,6 +10577,8 @@ class M3UHLSRedirectProxy(AuthMixin):
         """/status for a viewer: a whitelist, so a new admin field never leaks by default."""
         out = {k: full.get(k) for k in self.VIEWER_STATUS_KEYS}
         out['viewer'] = True
+        outage = full.get('provider_outage') or {}
+        out['provider_outage'] = {k: outage.get(k) for k in ('active', 'checking', 'since_epoch')}
         streams = []
         for st in full.get('streams', []):
             v = {k: st.get(k) for k in self.VIEWER_STREAM_KEYS}
@@ -10296,8 +10630,14 @@ class M3UHLSRedirectProxy(AuthMixin):
             body, csp = self._dashboard_with_csp(dashboard_path)
         except FileNotFoundError:      # missing, or swapped out during an update
             return web.Response(text="Dashboard not found", status=404)
-        return web.Response(body=body, content_type='text/html', charset='utf-8',
-                            headers={'Content-Security-Policy': self._frame_csp(csp)})
+        headers = {'Content-Security-Policy': self._frame_csp(csp), 'Vary': 'Accept-Encoding'}
+        if 'gzip' in request.headers.get('Accept-Encoding', '').lower():
+            packed = self.__dict__.get('_dashboard_gz')
+            if packed is None or packed[0] is not body:      # once per version of the page
+                packed = self._dashboard_gz = (body, gzip.compress(body, 6))
+            body = packed[1]
+            headers['Content-Encoding'] = 'gzip'
+        return web.Response(body=body, content_type='text/html', charset='utf-8', headers=headers)
 
     def _dashboard_with_csp(self, path: Path) -> Tuple[bytes, str]:
         """The page and its policy, worked out again only when the file changes."""
@@ -10517,9 +10857,12 @@ class M3UHLSRedirectProxy(AuthMixin):
             pick = candidates[:2]
             plan = [pick[i % len(pick)] for i in range(tries)]
         for channel in plan:
-            if await self.test_channel_health(channel):
+            works = await self.test_channel_health(channel)
+            if works:
                 self._note_channel_ok(channel)
                 return
+            if works is None:
+                return                       # no free account to ask: says nothing
             if self.portal_rate_limited:
                 return                       # asked too often: not an outage
         # Something may have played while the checks ran (a stream still
@@ -10592,11 +10935,11 @@ class M3UHLSRedirectProxy(AuthMixin):
 
         async def run():
             try:
-                if not await self.test_channel_health(channel_name):
+                if await self.test_channel_health(channel_name) is False:
                     self._record_serve_failure(channel_name)
             except Exception as e:
                 logger.debug(f"[OUTAGE-VIDEO] test of '{channel_name}' failed: {_err(e)}")
-        asyncio.create_task(run())
+        self._spawn(run())
 
     def _loop_reload(self, stream_key: str, channel_name: str,
                      request: web.Request) -> Optional[web.Response]:
@@ -10643,7 +10986,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             why = 'the channel is back'
             logger.info(f"[OUTAGE-VIDEO] '{log_safe(channel_name)}' is back - ending the outage "
                         f"video so the player tunes in again")
-        asyncio.create_task(self._kill_emby_transcode(channel_name, why))
+        self._spawn(self._kill_emby_transcode(channel_name, why))
         return web.Response(text=self.ENDLIST_PLAYLIST,
                             content_type='application/vnd.apple.mpegurl',
                             headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
@@ -10779,7 +11122,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         user = request.get('user') or {}
         logger.info(f"[VIDEO] {user.get('name', 'admin')} uploaded a {VIDEO_LABELS[kind].lower()} "
                     f"video ({got // 1024} KB) - converting")
-        asyncio.create_task(self._convert_video(kind, part, name, remove_source=True))
+        self._spawn(self._convert_video(kind, part, name, remove_source=True))
         return web.json_response({'ok': True, 'video': self._video_info(kind)}, status=202)
 
     async def _convert_video(self, kind: str, src: Path, name: str, remove_source: bool):
@@ -10978,7 +11321,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         lines = before + after
         for pattern, repl in cls._LOG_REDACTIONS:
             lines = [pattern.sub(repl, line) for line in lines]
-        return {'lines': lines, 'focus': len(before), 'around': mark.replace(' ', 'T'),
+        return {'lines': lines, 'focus': len(before), 'around': _shown_iso(datetime.fromtimestamp(around)),
                 'size': size, 'mtime': mtime, 'file': file, 'truncated': False}
 
     async def handle_logs(self, request: web.Request) -> web.Response:
@@ -11176,7 +11519,7 @@ class M3UHLSRedirectProxy(AuthMixin):
 
     def _source_in_use(self, src: SourceStatus) -> bool:
         """True while any stream or served channel is on this account."""
-        if src.active_streams:
+        if not src.is_free():
             return True
         if any(st.source is src for st in self.active_streams.values()):
             return True
@@ -11398,13 +11741,24 @@ class M3UHLSRedirectProxy(AuthMixin):
                 pass
         return out
 
+    @classmethod
+    def _report_shown(cls, r: dict) -> dict:
+        """The same for the dashboard, its times with their offset."""
+        out = cls._report_view(r)
+        for k in ('time', 'marked'):
+            try:
+                out[k] = _shown_iso(_saved_at(r, k))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return out
+
     def _reports_payload(self) -> dict:
         since = self._proxy_log_since()
-        return {'reports': [self._report_view(r) for r in reversed(self._distinct_reports()[-20:])],
+        return {'reports': [self._report_shown(r) for r in reversed(self._distinct_reports()[-20:])],
                 'emby': bool(self.emby_url and self.emby_api_key),
                 'max_side_minutes': self.EXPORT_MAX_SIDE_MIN,
                 'max_age_days': self.REPORT_MAX_AGE_DAYS,
-                'log_since': since.isoformat(timespec='seconds') if since else None}
+                'log_since': _shown_iso(since) if since else None}
 
     def _proxy_log_since(self) -> Optional[datetime]:
         """Time of the oldest line still in this proxy's log files."""
@@ -11453,7 +11807,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             # offset; the log and the marks use this server's local time.
             try:
                 at = _parse_saved(body['at'])
-            except (ValueError, OverflowError, OSError):
+            except (TypeError, ValueError, OverflowError, OSError):
                 return web.json_response({'error': 'at must be a date and time'}, status=400)
             at = at.replace(microsecond=0)
             if at > now + timedelta(minutes=2):
@@ -11465,7 +11819,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         else:
             try:
                 ago = int(body.get('minutes_ago') or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return web.json_response({'error': 'minutes_ago must be a whole number'}, status=400)
             if not 0 <= ago <= 1440:
                 return web.json_response({'error': 'minutes_ago must be between 0 and 1440'}, status=400)
@@ -11492,7 +11846,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                 when = f"for {day}{at_l:%H:%M} ({_ago_text(late)} before it was marked)"
             logger.info(f"[REPORT] Problem marked {when}" + (f": {note}" if note else ''))
         payload = self._reports_payload()
-        entry = self._report_view(entry)
+        entry = self._report_shown(entry)
         if self._is_viewer(request):
             payload = self._viewer_reports(payload)
             entry = {'time': entry['time'], 'note': entry['note']}
@@ -11519,7 +11873,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         body = body if isinstance(body, dict) else {}
         when = str(body.get('time') or '')
         note = body.get('note')
-        target = next((r for r in self._reports if self._report_view(r).get('time') == when
+        target = next((r for r in self._reports if when in (self._report_shown(r).get('time'), self._report_view(r).get('time'))
                        and (note is None or r.get('note', '') == self._clean_note(note))), None)
         # The list shows repeats of a mark once, so removing it removes them too.
         twins = set()
@@ -11531,7 +11885,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             return web.json_response({'error': 'That mark is not on the list any more.'}, status=404)
         self._reports = keep
         self._save_reports()
-        logger.info(f"[REPORT] Mark for {when.replace('T', ' ')} removed from the list")
+        logger.info(f"[REPORT] Mark for {when[:19].replace('T', ' ')} removed from the list")
         return web.json_response({'ok': True, **self._reports_payload()})
 
     # ---- problem suggestions -------------------------------------------
@@ -11597,10 +11951,10 @@ class M3UHLSRedirectProxy(AuthMixin):
                 person = {'name': first_name(u), 'device': device_type(d)}
                 if person not in people:
                     people.append(person)
-            item = {'at': m['_at'].isoformat(timespec='seconds'), 'channel': m['channel'],
+            item = {'at': _shown_iso(m['_at']), 'channel': m['channel'],
                     'sentence': m['title'], 'people': people}
             if not viewer:
-                item.update({'until': m['_until'].isoformat(timespec='seconds'), 'severity': m['severity'],
+                item.update({'until': _shown_iso(m['_until']), 'severity': m['severity'],
                              'viewers': [{'user': u, 'device': d} for u, d in pairs],
                              'details': [{'title': t, 'count': n} for t, n in m['counts'].most_common()]})
             out.append(item)
@@ -11659,7 +12013,7 @@ class M3UHLSRedirectProxy(AuthMixin):
         }
         logger.info(f"[TEST] '{channel}' test started by {self.channel_test['by'] or 'an admin'} "
                     f"on {len(self.channel_test['results'])} accounts")
-        self._channel_test_task = asyncio.create_task(self._run_channel_test(self.channel_test))
+        self._channel_test_task = self._spawn(self._run_channel_test(self.channel_test))
         return web.json_response(self.channel_test, status=202)
 
     async def _run_channel_test(self, job: dict):
@@ -11798,7 +12152,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             'days': PlayStats.KEEP_DAYS,
             'accounts': accounts,
             'channels': self.play_stats.channel_history(),
-            'since': datetime.fromtimestamp(since).isoformat(timespec='seconds') if since else None,
+            'since': _shown_iso(datetime.fromtimestamp(since)) if since else None,
         }, headers={'Cache-Control': 'no-store'})
 
     async def handle_report_suggest(self, request: web.Request) -> web.Response:
@@ -11837,8 +12191,8 @@ class M3UHLSRedirectProxy(AuthMixin):
                 hidden += 1
                 continue
             out.append({
-                'at': m['_at'].isoformat(timespec='seconds'),
-                'until': m['_until'].isoformat(timespec='seconds'),
+                'at': _shown_iso(m['_at']),
+                'until': _shown_iso(m['_until']),
                 'channel': m['channel'],
                 'severity': m['severity'],
                 'title': m['title'],
@@ -11852,9 +12206,9 @@ class M3UHLSRedirectProxy(AuthMixin):
             })
         # Most noticeable first, newest first within each level; or simply newest first.
         if order == 'newest':
-            out.sort(key=lambda x: x['at'], reverse=True)
+            out.sort(key=lambda x: datetime.fromisoformat(x['at']), reverse=True)
         else:
-            out.sort(key=lambda x: (x['severity'], x['at']), reverse=True)
+            out.sort(key=lambda x: (x['severity'], datetime.fromisoformat(x['at'])), reverse=True)
         total = len(out)
         out = out[:ProblemScan.MAX_MOMENTS]
 
@@ -11874,8 +12228,8 @@ class M3UHLSRedirectProxy(AuthMixin):
             'hidden_minor': hidden,
             'options': {'channels': sorted(channels, key=str.lower), 'users': sorted(users, key=str.lower),
                         'devices': sorted(devices, key=str.lower)},
-            'history_since': datetime.fromtimestamp(since_h).isoformat(timespec='seconds') if since_h else None,
-            'log_since': since_l.isoformat(timespec='seconds') if since_l else None,
+            'history_since': _shown_iso(datetime.fromtimestamp(since_h)) if since_h else None,
+            'log_since': _shown_iso(since_l) if since_l else None,
         }, headers={'Cache-Control': 'no-store'})
 
     # ---- export: gathering --------------------------------------------
@@ -11930,15 +12284,25 @@ class M3UHLSRedirectProxy(AuthMixin):
                 # that appear in log lines ("AAC Main"); they are labels the
                 # user typed, not credentials.
                 red.add_word(f'account-{n}-name', src.name)
+            # Thousands of channels usually share one address and login: once each.
+            seen: Set[str] = set()
             for url in (self.channel_cache.get(n) or {}).values():
-                self._register_stream_url(red, n, url)
+                head = url.split('?', 1)[0].rsplit('/', 1)[0] + '?' + url.partition('?')[2]
+                if head not in seen:
+                    seen.add(head)
+                    self._register_stream_url(red, n, url)
+                    if len(seen) >= 2000:
+                        break
+        for host in self._edge_hosts:
+            if not _is_private(host):
+                red.add_named('provider-host', host)
 
     @staticmethod
     def _register_stream_url(red: 'Redactor', n: int, url: str):
         parts = urllib.parse.urlsplit(url)
         if parts.hostname and not _is_private(parts.hostname):
             red.add_named('provider-host', parts.hostname)      # matched in any case
-        m = re.match(r'/(?:live/|movie/|series/|timeshift/)?([^/]+)/([^/]+)/[^/]+$', parts.path)
+        m = re.match(r'/(?:live/|movie/|series/|timeshift/)?([^/]+)/([^/]+)/\d+(?:\.\w+)?$', parts.path)
         # /user/pass/id: an all-digit user name or password is still an account
         # (add_secret matches those only as whole words). A path whose first
         # part is a known word or a segment file name is not an account.
@@ -12141,6 +12505,21 @@ class M3UHLSRedirectProxy(AuthMixin):
             lines.append(f'{s.key} = {shown}{mark}')
         return [red.text(l) for l in lines], changed
 
+    @staticmethod
+    def _codes_for_export(saved: dict) -> dict:
+        """provider_codes.json without the pages' own words as keys: those are
+        lower-cased and cut, so a login in one would not be recognised."""
+        codes, n = {}, 0
+        for key, entry in (saved.get('codes') or {}).items():
+            if str(key).startswith('body:'):
+                n += 1
+                key = f'page-{n}'
+                sample = str((entry or {}).get('sample') or '')
+                if len(sample) >= 120:           # cut mid-word: drop the piece
+                    entry = {**entry, 'sample': sample.rpartition(' ')[0] + ' ...'}
+            codes[key] = entry
+        return {**saved, 'codes': codes}
+
     async def _build_support_bundle(self, center: datetime, start_dt: datetime, end_dt: datetime,
                                     want_emby: bool) -> dict:
         start, end = start_dt.strftime('%Y-%m-%d %H:%M:%S'), end_dt.strftime('%Y-%m-%d %H:%M:%S')
@@ -12180,9 +12559,12 @@ class M3UHLSRedirectProxy(AuthMixin):
             for path in ('provider_codes.json', 'down_channels.json'):
                 try:
                     with open(path, encoding='utf-8') as f:
-                        files[path] = red.text(f.read()).splitlines()
-                except OSError:
-                    pass
+                        saved = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if path == 'provider_codes.json' and isinstance(saved, dict):
+                    saved = self._codes_for_export(saved)
+                files[path] = [red.text(l) for l in json.dumps(saved, indent=1).splitlines()]
             emby_dropped = Counter()
             if emby:
                 kept, emby_dropped = emby_extract(emby['lines'], start, end, channels, red)
@@ -12211,6 +12593,9 @@ class M3UHLSRedirectProxy(AuthMixin):
                 clean = []
                 for line in files[name]:
                     bad, sus = red.verify(line)
+                    if bad:             # in this app's own wording, or missed once: replace it too
+                        line = red.known(line)
+                        bad, sus = red.verify(line)
                     if bad:
                         fatal.update(bad)
                     elif sus:
@@ -12224,6 +12609,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                                    + ', '.join(kinds) + '). Nothing was exported.')
             summary = self._support_summary(center, start, end, files, changed, emby, emby_dropped,
                                             red, withheld, [red.text(n) for n in notes])
+            summary = [red.known(l) if red.verify(l)[0] else l for l in summary]
             if any(red.verify(l)[0] for l in summary):
                 raise RuntimeError('a private value was still present in the summary. Nothing was exported.')
             out = OrderedDict([('SUMMARY.txt', summary)])
@@ -12386,11 +12772,13 @@ class M3UHLSRedirectProxy(AuthMixin):
         try:
             center = datetime.fromisoformat(body['center']) if body.get('center') else now
             side = int(body.get('minutes') or 30)
-        except (TypeError, ValueError):
+            if center.tzinfo is not None:
+                center = _to_local(center)
+            if not 1 <= (now - center).days + 2 <= 3650:
+                raise ValueError('out of reach')
+        except (TypeError, ValueError, OverflowError, OSError):
             return web.json_response({'error': 'center must be a date and time, minutes a whole number'},
                                      status=400)
-        if center.tzinfo is not None:
-            center = _to_local(center)
         side = max(5, min(self.EXPORT_MAX_SIDE_MIN, side))
         start, end = center - timedelta(minutes=side), min(now, center + timedelta(minutes=side))
         if self._export_busy:
@@ -12418,7 +12806,7 @@ class M3UHLSRedirectProxy(AuthMixin):
                     f"{sum(bundle['withheld'].values())} withheld")
         return web.json_response({'id': export_id, 'files': files, 'withheld': bundle['withheld'],
                                   'counts': bundle['counts'], 'notes': bundle['notes'],
-                                  'start': bundle['start'], 'end': bundle['end']},
+                                  'start': _shown_iso(start), 'end': _shown_iso(end)},
                                  headers={'Cache-Control': 'no-store'})
 
     async def handle_support_download(self, request: web.Request) -> web.Response:
@@ -12515,7 +12903,7 @@ class M3UHLSRedirectProxy(AuthMixin):
             return web.json_response({'error': 'Some values were not accepted', 'errors': errors},
                                      status=400)
         sensitive = [k for k, v in clean.items()
-                     if fields[k].section in ('security', 'email') and self._current_value(fields[k]) != v]
+                     if fields[k].section in ('security', 'email', 'emby') and self._current_value(fields[k]) != v]
         if sensitive:
             refused = await self._reconfirm(request, body)
             if refused:
@@ -12677,7 +13065,9 @@ class M3UHLSRedirectProxy(AuthMixin):
         logger.info(f"Status: http://{self.host}:{self.port}/status")
         logger.info("=" * 60)
         
-        web.run_app(app, host=self.host, port=self.port, access_log=None)
+        # Docker kills a container 10 s after asking it to stop. Leave time to
+        # save the histories, whatever downloads are still running.
+        web.run_app(app, host=self.host, port=self.port, access_log=None, shutdown_timeout=4)
 
 
 if __name__ == '__main__':

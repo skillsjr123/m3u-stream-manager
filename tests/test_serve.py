@@ -144,7 +144,11 @@ api_key = testkey
         with open(f'/tmp/fake_src{i}.m3u', 'w') as f:
             f.write('#EXTM3U\n#EXTINF:-1 tvg-name="BIG TEN NETWORK HD",BIG TEN NETWORK HD\n')
             f.write(f'http://ACCT0001.provider.example/live/{a}/1234/96182.m3u8\n')
-    return m.M3UHLSRedirectProxy('test_config_serve.ini')
+    p = m.M3UHLSRedirectProxy('test_config_serve.ini')
+    # These suites check what happens while the media server is answering;
+    # test_round25.py covers when it is not.
+    p._emby_judges = lambda: True
+    return p
 
 
 def report(label, ok):

@@ -2099,6 +2099,9 @@
         }
 
         .linkbtn:hover { text-decoration: underline; }
+        .role-viewer #guide-overlay [data-settings] { color: inherit; opacity: 1; cursor: text; text-decoration: none; }
+        .role-viewer #guide-overlay [data-settings]::after { content: none; }
+        .role-viewer #guide-overlay .btn[data-settings], .g-now[hidden] { display: none; }
         .linkbtn.footer-version { color: var(--muted); }
         .linkbtn.footer-version:hover, .linkbtn.footer-version:focus-visible { color: var(--accent); }
 
@@ -5330,7 +5333,7 @@ void main() {
             recentState.busy = true;
             try {
                 const admin = isAdmin();
-                const r = await fetch('/api/recent', { cache: 'no-store' });
+                const r = await fetchSoon('/api/recent');
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const body = await r.json();
                 // Asked as the other role: drop it, and ask again on the next tick.
@@ -5742,7 +5745,7 @@ void main() {
             if (!isAdmin() || playHist.busy || (!force && Date.now() - playHist.at < 60000)) return;
             playHist.busy = true;
             try {
-                const r = await fetch('/api/play-history', { cache: 'no-store' });
+                const r = await fetchSoon('/api/play-history');
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 playHist.data = await r.json();
                 playHist.at = Date.now();
@@ -5893,7 +5896,10 @@ void main() {
                 if (body.test && body.test.running && tsState.open) testState.timer = setTimeout(loadChannelTest, 1500);
             } catch (e) {
                 el('ts-test-status').className = 'ts-status err';
-                el('ts-test-status').textContent = `Could not read the test: ${e.message}`;
+                const running = el('ts-test-btn').disabled;
+                el('ts-test-status').textContent = `Could not read the test: ${e.message}` + (running ? '. Trying again…' : '');
+                clearTimeout(testState.timer);
+                if (running && tsState.open) testState.timer = setTimeout(loadChannelTest, 3000);
             } finally {
                 testState.busy = false;
             }
@@ -6275,6 +6281,22 @@ void main() {
 
         const nativeFetch = window.fetch.bind(window);
 
+        // For what refreshes by itself: a request that hangs is given up after
+        // 10 s, so the next one goes out.
+        async function fetchSoon(url) {
+            const ctl = new AbortController();
+            const giveUp = setTimeout(() => ctl.abort(), 10000);
+            try {
+                const r = await fetch(url, { cache: 'no-store', signal: ctl.signal });
+                const text = await r.text();
+                return { ok: r.ok, status: r.status, json: async () => JSON.parse(text) };
+            } catch (e) {
+                throw ctl.signal.aborted ? new Error('no answer from the proxy') : e;
+            } finally {
+                clearTimeout(giveUp);
+            }
+        }
+
         // "Ask again before admin changes": the server answers confirm_needed,
         // this asks for the password (and two-step code) and sends the same
         // request again with them. Cancel hands back the server's refusal.
@@ -6324,6 +6346,14 @@ void main() {
         });
 
         async function sendWithReconfirm(input, init) {
+            try {
+                return await sendAskingAgain(input, init);
+            } finally {
+                if (!reconfirmState) { el('rc-password').value = ''; el('rc-code').value = ''; }
+            }
+        }
+
+        async function sendAskingAgain(input, init) {
             let response = await nativeFetch(input, init);
             if (response.status !== 403 && response.status !== 429) return response;
             let info = await response.clone().json().catch(() => null);
@@ -6384,12 +6414,10 @@ void main() {
         async function initAuth() {
             try {
                 const r = await nativeFetch('/api/auth/state', { cache: 'no-store' });
-                if (r.status === 404) {
-                    // An older proxy build without sign-in.
-                    authState.required = false;
-                    return unlockDashboard();
-                }
-                applyAuthState(await r.json());
+                const s = await r.json();
+                // Something in front of the proxy answering for it is not "sign-in is off".
+                if (!r.ok || typeof s.login_required !== 'boolean') throw new Error(`HTTP ${r.status}`);
+                applyAuthState(s);
             } catch (error) {
                 // Proxy unreachable: show the dashboard's own offline banner and retry.
                 authState.locked = false;
@@ -6455,6 +6483,7 @@ void main() {
             screen.classList.remove('open');
             screen.setAttribute('aria-hidden', 'true');
             document.documentElement.classList.remove('auth-locked');
+            el('auth-card-body').replaceChildren();      // the typed password goes with it
             applyRole();
             if (wasLocked) { updateDashboard(); refreshPlaylistInfo(); }
             // Settings that could not load while signed out loads now.
@@ -6466,6 +6495,8 @@ void main() {
         function applyRole() {
             const viewer = !isAdmin();
             document.documentElement.classList.toggle('role-viewer', viewer);
+            // Settings are for admins: to anyone else their names in the Guide are plain text.
+            document.querySelectorAll('#guide-overlay [data-settings]').forEach(b => { b.disabled = viewer; });
             syncMoreMenu();
             recentState.at = 0;          // the strip differs by role: fetch it again
             el('acct-open-btn').hidden = false;
@@ -6656,7 +6687,7 @@ void main() {
                 authState.pending = null;
                 showAuth('login');
             } else if (act === 'signout') {
-                await authPost('/api/auth/logout');
+                if (!await signedOut()) return authMsg(SIGNOUT_FAILED);
                 showAuth('login');
             } else if (act === 'forgot') {
                 authState.name = el('a-name') ? el('a-name').value.trim() : authState.name;
@@ -7165,6 +7196,7 @@ void main() {
                             <button class="btn sm" type="button" data-enroll="copy">${icon('i-copy')}<span>Copy all</span></button>
                             <button class="btn sm" type="button" data-enroll="download">${icon('i-download')}Download</button>
                         </div>
+                        ${where === 'auth' ? '<div class="auth-msg" id="a-msg" role="status"></div>' : ''}
                         <button class="btn primary" type="button" data-enroll="done">I've saved them</button>
                     </div>`;
                 return;
@@ -7238,6 +7270,13 @@ void main() {
                 btn.disabled = false;
             }
         }
+
+        // Signed out for sure, or false: the sign-in screen must not hide a session that is still open.
+        async function signedOut() {
+            const r = await authPost('/api/auth/logout');
+            return r.ok || r.status === 401;
+        }
+        const SIGNOUT_FAILED = 'Could not sign out. You are still signed in here. Try again in a moment.';
 
         async function enrollClick(b, where) {
             const act = b.dataset.enroll;
@@ -7338,7 +7377,13 @@ void main() {
             overlay.classList.remove('visible');
             overlay.setAttribute('aria-hidden', 'true');
             setPageLocked(false);
-            setTimeout(() => { if (!acctState.open) overlay.classList.remove('open'); }, 160);
+            acctState.showKey = false;
+            acctState.key = null;
+            setTimeout(() => {
+                if (acctState.open) return;
+                overlay.classList.remove('open');
+                el('acct-body').replaceChildren();       // no key or temporary password left in the page
+            }, 160);
             if (refocus) focusBack(acctState.returnTo && document.contains(acctState.returnTo) ? acctState.returnTo
                 : acctState.mode === 'people' ? el('people-open-btn') : el('acct-open-btn'));
         }
@@ -7428,7 +7473,8 @@ void main() {
             // A background reload redraws the panel; keep whatever is being typed.
             const body = el('acct-body');
             const typed = {};
-            body.querySelectorAll('input[id]:not([readonly]), select[id]').forEach(n => {
+            // Not the two-step rule: it shows what is in force, never a choice that was refused.
+            body.querySelectorAll('input[id]:not([readonly]), select[id]:not([data-twostep-policy])').forEach(n => {
                 typed[n.id] = n.type === 'checkbox' ? n.checked : n.value;
             });
             const focusId = body.contains(document.activeElement) ? document.activeElement.id : null;
@@ -7857,7 +7903,7 @@ void main() {
                 if (f) f.focus();
             }
             else if (act === 'signout') {
-                await authPost('/api/auth/logout');
+                if (!await signedOut()) return acctStatus('me', SIGNOUT_FAILED);
                 closeAccount(false);
                 authState.user = null;
                 showAuth('login');
@@ -7972,22 +8018,28 @@ void main() {
                     if (!ok) return renderAccount();
                 }
                 const ok = await userUpdate({ name, role: t.value }, `${name} is now ${t.value === 'admin' ? 'an admin' : 'a viewer'}.`);
-                if (!ok) renderAccount();
+                if (!ok) redrawRefused();
             } else if (t.dataset.userRequire2) {
                 const name = t.dataset.userRequire2;
                 const ok = await userUpdate({ name, require_two_step: t.checked },
                     t.checked ? `${name} must now use two-step sign-in${(acctState.users.find(u => u.name === name) || {}).two_step ? '' : ' and will set it up at their next sign-in'}.`
                               : `${name} no longer has to use two-step sign-in.`);
-                if (!ok) renderAccount();
+                if (!ok) redrawRefused();
             } else if (t.dataset.twostepPolicy) {
                 await setTwoStepPolicy(t.value);
             } else if (t.dataset.userEnabled) {
                 const name = t.dataset.userEnabled;
                 const ok = await userUpdate({ name, enabled: t.checked },
                     t.checked ? `${name} can sign in again.` : `${name} is turned off and signed out everywhere.`);
-                if (!ok) renderAccount();
+                if (!ok) redrawRefused();
             }
         });
+
+        // Put the controls back to what the server has, and keep the reason on screen.
+        function redrawRefused(text = acctState.refused) {
+            renderAccount();
+            acctStatus('users', text || 'Not changed');
+        }
 
         async function setTwoStepPolicy(value) {
             const labels = { 0: 'optional', 2: 'required for admins', 1: 'required for everyone' };
@@ -8004,13 +8056,11 @@ void main() {
                 r = await fetch('/api/settings', { method: 'POST', headers: SETTINGS_HEADERS,
                                                    body: JSON.stringify({ changes: { 'security.require_2fa': String(value) } }) });
             } catch (e) {
-                acctStatus('users', esc(`Could not save: ${e.message}`));
-                return renderAccount();
+                return redrawRefused(esc(`Could not save: ${e.message}`));
             }
             const data = await r.json().catch(() => ({}));
             if (!r.ok) {
-                acctStatus('users', esc(data.error || (data.errors && Object.values(data.errors)[0]) || `Failed (HTTP ${r.status})`));
-                return renderAccount();
+                return redrawRefused(esc((data.errors && Object.values(data.errors)[0]) || data.error || `Failed (HTTP ${r.status})`));
             }
             let s;
             try {
@@ -8029,7 +8079,8 @@ void main() {
         async function userUpdate(body, okText) {
             const r = await authPost('/api/users/update', body);
             if (!r.ok) {
-                acctStatus('users', esc(r.body.error || `Failed (HTTP ${r.status})`));
+                acctState.refused = esc(r.body.error || `Failed (HTTP ${r.status})`);
+                acctStatus('users', acctState.refused);
                 return false;
             }
             const meChanged = acctState.me && body.name.toLowerCase() === acctState.me.toLowerCase();
@@ -8341,7 +8392,10 @@ void main() {
             else body.scrollTop = stick ? body.scrollHeight : prevTop;
 
             let stats = `Showing ${shown.toLocaleString()} of ${logsState.total.toLocaleString()} lines`;
-            if (logsAround()) stats += ` around ${tsTime(logsState.meta && logsState.meta.around || el('logs-around').value, true)}`;
+            if (logsAround()) {
+                const at = logsState.meta && logsState.meta.around || el('logs-around').value;
+                stats += ` around ${tsTime(at, true)}${serverClock(at) ? ` (${serverClock(at)})` : ''}`;
+            }
             if (logsState.meta && logsState.meta.truncated) {
                 stats += ' · older lines are past the 4 MB read window';
             }
@@ -8378,7 +8432,7 @@ void main() {
             const mine = ++logsState.seq;
             logsState.inflight++;
             try {
-                const response = await fetch(`/logs?${query}`, { cache: 'no-store' });
+                const response = await fetchSoon(`/logs?${query}`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
                 if (!logsState.open || mine !== logsState.seq) return;   // a newer request has answered
@@ -9378,7 +9432,8 @@ void main() {
             const n = Object.keys(settingsState.edits).length;
             if (!n || settingsState.saving || Object.keys(settingsState.errors).length) return;
             const changes = {};
-            for (const [key, value] of Object.entries(settingsState.edits)) {
+            const sent = { ...settingsState.edits };
+            for (const [key, value] of Object.entries(sent)) {
                 const f = settingsState.fields[key];
                 changes[key] = (f.kind === 'int' || f.kind === 'float') ? Number(value)
                     : f.kind === 'bool' ? Boolean(value) : String(value).trim();
@@ -9399,8 +9454,13 @@ void main() {
                 }
                 if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
                 loadSettingsData(body.settings);
-                settingsState.edits = {};
-                settingsState.errors = {};
+                // Only what was sent is saved: a field changed meanwhile stays an edit.
+                for (const key of Object.keys(sent)) {
+                    if (settingsState.edits[key] === sent[key]) {
+                        delete settingsState.edits[key];
+                        delete settingsState.errors[key];
+                    }
+                }
                 renderSettings();
                 const count = body.changed.length;
                 updateSettingsFoot(`${icon('i-check')}Saved ${count} change${count === 1 ? '' : 's'} at ${new Date().toLocaleTimeString()}. Applied live.`, 'ok');
@@ -10116,8 +10176,17 @@ void main() {
         // view: which the right pane shows, the picked moment or the export preview.
         const tsState = { open: false, data: null, build: null, file: 0, busy: false, view: 'moment', extraCenter: null };
 
-        // Server times come without a zone and are local to the server, which
-        // is normally the same place as the viewer.
+        // The server's own clock at a moment, when the browser's differs: log
+        // lines carry the server's time. '' when they agree.
+        function serverClock(iso) {
+            const m = /T(\d\d:\d\d:\d\d)(?:[+-]\d\d:\d\d|Z)$/.exec(String(iso || ''));
+            const d = new Date(iso);
+            if (!m || isNaN(d)) return '';
+            const here = [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+            return here === m[1] ? '' : `${m[1]} in the log, which uses the server's time zone`;
+        }
+
+        // Server times carry the server's offset; they are shown in the browser's zone.
         function tsTime(iso, seconds) {
             const d = new Date(iso);
             if (isNaN(d)) return String(iso || '');
@@ -10243,7 +10312,7 @@ void main() {
                 el('ts-center').value = data.report.time;
                 el('ts-center').dispatchEvent(new Event('change'));
                 const short = data.warning && data.log_since;
-                tsStatus('ts-mark-status', `Marked ${tsTime(data.report.time)}. It is picked for the export below.`
+                tsStatus('ts-mark-status', `Marked ${tsTime(data.report.time)}.${isAdmin() ? ' It is picked for the export below.' : ''}`
                          + (short ? ` This proxy's log only goes back to ${tsTime(data.log_since)}, so an export will show`
                                     + ' less from before then.' : ''), short ? 'warn' : 'ok');
             } catch (e) {
@@ -10675,7 +10744,7 @@ void main() {
                             <button class="btn" type="button" data-act="export">Export around this</button>
                         </div>
                     </div>
-                    <div class="ts-excerpt-head"><span>The log around ${esc(tsTime(m.at, true))}</span><span id="ts-excerpt-count">${entry && entry.lines ? `${entry.lines.length} lines` : ''}</span></div>
+                    <div class="ts-excerpt-head"><span>The log around ${esc(tsTime(m.at, true))}${serverClock(m.at) ? ` (${esc(serverClock(m.at))})` : ''}</span><span id="ts-excerpt-count">${entry && entry.lines ? `${entry.lines.length} lines` : ''}</span></div>
                     <div class="ts-excerpt" id="ts-excerpt" tabindex="0" role="region" aria-label="Log lines around this moment">${excerptHTML(entry)}</div>
                 </div>`;
             if (entry) {
@@ -10760,7 +10829,7 @@ void main() {
             const seq = ++sgState.seq;
             const q = new URLSearchParams({ hours: el('ts-sg-hours').value, look: el('ts-sg-look').value,
                                             minor: el('ts-sg-minor').checked ? '1' : '0', order: sgState.order });
-            if (!sgState.data) el('ts-sg-list').innerHTML = '<div class="ts-none">Looking through the log…</div>';
+            if (!sgState.data) setHTML(el('ts-sg-list'), '<div class="ts-none">Looking through the log…</div>');
             el('ts-sg-list').setAttribute('aria-busy', 'true');
             try {
                 const r = await fetch(`/api/reports/suggest?${q}`, { cache: 'no-store' });
@@ -10772,7 +10841,7 @@ void main() {
             } catch (e) {
                 if (seq !== sgState.seq) return;
                 sgState.data = null;
-                el('ts-sg-list').innerHTML = `<div class="ts-none">${esc(`Could not read the log: ${e.message}`)}</div>`;
+                setHTML(el('ts-sg-list'), `<div class="ts-none">${esc(`Could not read the log: ${e.message}`)}</div>`);
                 el('ts-sg-foot').textContent = '';
                 if (tsState.view !== 'export') renderTsPane();
             } finally {
@@ -10992,7 +11061,7 @@ void main() {
             const next = e.target.closest('[data-goto]');
             if (next) { showGuideSection(next.dataset.goto); return; }
             const set = e.target.closest('[data-settings]');
-            if (set) {
+            if (set && isAdmin()) {
                 closeGuide(false);
                 settingsState.group = set.dataset.settings;
                 openSettings();
