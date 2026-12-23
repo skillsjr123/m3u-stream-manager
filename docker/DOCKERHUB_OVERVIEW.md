@@ -11,7 +11,7 @@ troubleshooting export that is safe to post publicly.
 - Runs as `PUID:PGID` (default 99:100). Health check: `/health`.
 - Source, setup guide and issues: https://github.com/skillsjr123/m3u-stream-manager
 - Security policy and how to report a problem privately: SECURITY.md in that repository.
-- Licence: MIT.
+- Licence: MIT. Free, with every feature included. To support the project: https://github.com/sponsors/skillsjr123
 
 The update history below is the same as CHANGELOG.md in the repository and
 `/app/CHANGELOG.md` inside the image.
