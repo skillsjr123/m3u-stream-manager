@@ -92,6 +92,12 @@ the bundle replaces every private value and can be attached to an issue in
 [Issues](https://github.com/skillsjr123/m3u-stream-manager/issues). For a security problem, follow [SECURITY.md](SECURITY.md)
 instead of opening an issue.
 
+## Support the project
+
+M3U Stream Manager is free, and every feature is included. If it helps you and
+you'd like to give something back, you can
+[sponsor it on GitHub](https://github.com/sponsors/skillsjr123). Thank you.
+
 ## Licence and third-party notices
 
 Released under the MIT licence: see [LICENSE](LICENSE).
