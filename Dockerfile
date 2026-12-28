@@ -12,7 +12,7 @@
 # Python image is rebuilt with security fixes. To move by hand:
 #   docker buildx imagetools inspect python:3.12-slim-trixie   (copy the Digest line)
 # Written out in full (not through an ARG) so Dependabot can read and update it.
-FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ARG APP_VERSION=1.0.0
 LABEL org.opencontainers.image.title="M3U Stream Manager" \
