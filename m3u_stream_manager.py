@@ -1419,6 +1419,11 @@ _TL_STARTSTOP = re.compile(r'Playback (start|stopped) reported by app (.+?) on (
 _TL_IDLE = re.compile(r'PlaySession ([0-9A-F]{12})-\d+ has gone idle')
 _TL_SEGMENT = re.compile(r'http/\d\.\d GET \S*?/hls\d*/([0-9A-F]{5,12})-\d+/[0-9A-F]{5,12}-\d+_(\d+)\.(?:ts|m4s|mp4)')
 _TL_PLAYLIST = re.compile(r'http/\d\.\d GET \S*?\.m3u8\?\S*?PlaySessionId=([0-9A-F]{12})')
+# On direct play the player reads the server's own copy of the live stream, and
+# those addresses name the stream but no play session (dev VM, 2026-12-29). Who
+# asked is told by the stream, the address and the app together.
+_TL_DIRECT = re.compile(r'http/\d\.\d GET \S*?/LiveStreamFiles/([0-9a-f]{16,})/hls\d*/(?:(\d+)\.(?:ts|m4s|mp4)|(\w+)\.m3u8)'
+                        r'.*?Source Ip: ([^\s,]+)(?:.*?User-Agent=(.*?)(?:, [A-Z][\w-]*=|$))?')
 TIMELINE_DETAIL_MINUTES = 20     # minute-by-minute rows this far either side of the mark
 # Roku players fetch video in bursts and routinely pause 15-20s between them
 # on sessions that play perfectly (measured 2026-12-13: of 44 gaps of 15s+
@@ -1434,6 +1439,27 @@ def _hms(ms: int) -> str:
     return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
 
 
+def _direct_owners(sess: Dict[str, dict], asked: List[tuple]) -> List[str]:
+    """
+    The play sessions behind one direct-play stream's requests, in the order they
+    started: those that began as the player loaded the stream's master playlist, or,
+    when the log starts later than that, the only session it can be.
+    """
+    free = {k: d for k, d in sess.items() if d['label'] and not d['segs'] and not d['pls']}
+    loads = [t for t, what, _ in asked if what == 'master']
+    began = {k: d['start'] for k, d in free.items() if d['start']}
+    owners = []
+    for t in loads:
+        near = [(abs((t - b).total_seconds()), k) for k, b in began.items() if k not in owners]
+        if near and min(near)[0] <= 5:
+            owners.append(min(near)[1])
+    if not owners:
+        first, last = asked[0][0], asked[-1][0]
+        maybe = [k for k, d in free.items() if not d['start'] and d['first'] <= last and d['last'] >= first]
+        owners = maybe if len(maybe) == 1 else []
+    return sorted(owners, key=lambda k: sess[k]['start'] or sess[k]['first'])
+
+
 def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
                   red: Redactor) -> Tuple[List[str], List[str]]:
     """
@@ -1445,13 +1471,14 @@ def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
 
     def get(sid):
         return sess.setdefault(sid, {'label': None, 'segs': [], 'pls': [], 'progress': [],
-                                     'events': [], 'first': None, 'last': None})
+                                     'events': [], 'first': None, 'last': None, 'start': None, 'shared': False})
 
     def touch(d, t):
         d['first'] = d['first'] or t
         d['last'] = t
 
     by_prefix: Dict[str, List[Tuple[datetime, int]]] = {}
+    direct: Dict[tuple, List[tuple]] = {}       # (stream, address, app) -> [(time, what, piece)]
     for raw in lines:
         m = EMBY_LINE.match(raw.rstrip('\n'))
         if not m:
@@ -1475,6 +1502,8 @@ def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
                 d['label'] = (f"{title if title in channels else '<library item>'} on "
                               f"{red.pseudo('device', dev)} ({red.text(app)})")
             if kind:
+                if kind == 'start':
+                    d['start'] = d['start'] or t
                 d['events'].append((t, f"playback {kind} reported at position {_hms(int(pos))}"))
             else:
                 d['progress'].append((t, int(pos), paused == 'True'))
@@ -1491,6 +1520,11 @@ def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
             # Segment paths carry a prefix of the session id; matched up below.
             by_prefix.setdefault(sg.group(1), []).append((t, int(sg.group(2))))
             continue
+        dr = _TL_DIRECT.search(msg)
+        if dr:
+            stream, piece, playlist, who, app = dr.groups()
+            direct.setdefault((stream, who, app), []).append((t, playlist or 'piece', int(piece or 0)))
+            continue
         pl = _TL_PLAYLIST.search(msg)
         if pl:
             d = get(pl.group(1))
@@ -1504,6 +1538,24 @@ def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
         for t, _ in items:
             d['first'] = min(d['first'] or t, t)
             d['last'] = max(d['last'] or t, t)
+
+    for asked in direct.values():
+        owners = _direct_owners(sess, asked)
+        if not owners:
+            continue
+        spans = [(sess[k]['start'] or sess[k]['first'], sess[k]['last']) for k in owners]
+        if any(b[0] < a[1] - timedelta(seconds=5) for a, b in zip(spans, spans[1:])):
+            for k in owners:                    # two players at once, and nothing in a request says which
+                sess[k]['shared'] = True
+        for t, what, piece in asked:
+            begun = [k for k, sp in zip(owners, spans) if sp[0] <= t + timedelta(seconds=5)] or owners[:1]
+            for k in ([k for k in begun if sess[k]['shared']] if sess[begun[-1]]['shared'] else begun[-1:]):
+                d = sess[k]
+                if what == 'piece':
+                    d['segs'].append((t, piece))
+                else:
+                    d['pls'].append(t)
+                d['first'], d['last'] = min(d['first'], t), max(d['last'], t)
 
     out = ['Playback timeline, from the media server\'s log',
            'For each play session: gaps in what the player asked for, jumps in its position, and',
@@ -1523,12 +1575,16 @@ def emby_timeline(lines: Iterable[str], center: datetime, channels: Set[str],
         if d['progress'] and not d['segs'] and not d['pls']:
             out.append("  (this app's video requests are not in a form this timeline can follow; only its "
                        "progress reports are shown)")
+        if d['shared']:
+            out.append("  (another player at the same address had this channel open too: their requests cannot be "
+                       "told apart and are counted together)")
         notes = list(d['events'])
         segs = d['segs']
         for (a, na), (b, nb) in zip(segs, segs[1:]):
             gap = (b - a).total_seconds()
             if gap >= TIMELINE_VIDEO_GAP:
-                notes.append((a, f"no video requested for {gap:.0f}s (after piece {na}, next {nb})"))
+                again = ', so that part played twice' if na - TIMELINE_BACKSTEP <= nb <= na else ''
+                notes.append((a, f"no video requested for {gap:.0f}s (after piece {na}, next {nb}{again})"))
                 summary.append(f"  {a:%H:%M:%S}  {d['label'] or sid}: no video requested for {gap:.0f}s")
             elif nb < na - TIMELINE_BACKSTEP:
                 notes.append((b, f"asked for older video again (piece {nb} after {na})"))
@@ -2769,7 +2825,7 @@ SETTINGS = (
 _SETTINGS_BY_KEY = {s.key: s for s in SETTINGS}
 
 # Release version. Bump it with every image you publish and add a CHANGELOG.md entry.
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.2.1'
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -13090,7 +13146,11 @@ class M3UHLSRedirectProxy(AuthMixin):
                 if len(gaps) > 15:
                     out.append(f"  ... and {len(gaps) - 15} more")
             else:
-                out.append(f'  No player went {TIMELINE_VIDEO_GAP}s or more without asking for video')
+                unseen = sum('not in a form this timeline can follow' in l
+                             for l in files.get('emby/playback_timeline.txt', []))
+                out.append(f'  No player went {TIMELINE_VIDEO_GAP}s or more without asking for video'
+                           + (f", as far as the log shows: {unseen} play session{'' if unseen == 1 else 's'} "
+                              f"could not be followed" if unseen else ''))
             if any(l.startswith('No play session within') for l in files.get('emby/playback_timeline.txt', [])):
                 out.append(f'  No play session within {TIMELINE_DETAIL_MINUTES} minutes of the marked time')
             nf = len(emby['ffmpeg'])

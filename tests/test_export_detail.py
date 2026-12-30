@@ -10,6 +10,7 @@ Covers:
   2. ffmpeg: progress kept around the mark, frozen frames reported, midnight
   3. redaction: versions in JSON, .NET namespaces, real host names still hidden
   4. emby_extract: "has gone idle" kept, repeated error reports collapsed
+  5. playback_timeline: players on direct play, whose requests carry no session id
 """
 import os, sys
 from datetime import datetime
@@ -145,6 +146,85 @@ def main():
     ok.append(report("first error report kept in full", joined.count('Connection refused') == 1))
     ok.append(report("the repeat points back to it", '(same error report as at 23:59:42)' in joined))
     ok.append(report("'has gone idle' kept", 'has gone idle' in joined))
+
+    print("\nTest 5: a player on direct play, whose requests carry no session id")
+    from datetime import timedelta as td
+    A, B, C = 'AAAA00000001', 'BBBB00000002', 'CCCC00000003'
+    H1, H2 = '977172ebc8d845cda2448820e42ad532', '2bfb54e38c27469ebd64e0e9210a03e4'
+    IP2 = PUBIP.replace('.77', '.78')
+    b0 = datetime(2026, 12, 29, 22, 0, 0)
+
+    def at(sec):
+        return (b0 + td(seconds=sec)).strftime('%Y-%m-%d %H:%M:%S.000')
+
+    def said(sec, sid, dev, title, kind='progress (TimeUpdate)', pos=None):
+        return (f"{at(sec)} Info SessionManager: Playback {kind} reported by app AndroidTv 2.5.03a on {dev} playing "
+                f"{title}. Position: {(sec if pos is None else pos) * 1000} ms. PlaySessionId: {sid}-0. IsPaused: False")
+
+    def asks(sec, h, ip, what, ua='Emby/2.5.03a (Linux;Android 11)'):
+        return (f"{at(sec)} Info LiveStreamService-0HN:0001: http/1.1 GET http://{mark(HOST)}:8096/emby/LiveTv/"
+                f"LiveStreamFiles/{h}/hls/{what}?api_key={mark('0123456789abcdef0123456789abcdef')} Source Ip: "
+                f"{mark(ip)}, Connection=keep-alive, Host={mark(HOST)}, User-Agent={ua}, Accept-Encoding=identity")
+
+    def viewer(sid, dev, title, h, ip, start, end, hole=None, piece=0):
+        out = [said(start, sid, dev, title, 'start', 0), asks(start, h, ip, 'master.m3u8')]
+        for sec in range(start + 1, end, 3):
+            if hole and hole[0] < sec < hole[1]:
+                continue
+            if hole and hole[1] <= sec < hole[1] + 3:        # ran dry: loads the stream again and repeats a piece
+                out.append(asks(sec, h, ip, 'master.m3u8'))
+                piece -= 1
+            out += [asks(sec, h, ip, 'live.m3u8'), asks(sec, h, ip, f'{piece}.ts')]
+            out.append(f"{at(sec)} Info LiveStreamService-0HN:0001: http/1.1 Response 200 to {mark(ip)}. Time: 4ms. "
+                       f"GET http://{mark(HOST)}:8096/emby/LiveTv/LiveStreamFiles/{h}/hls/{piece}.ts?x=1 Headers: a")
+            piece += 1
+        out += [said(sec, sid, dev, title) for sec in range(start + 10, end, 10)]
+        return out + [said(end, sid, dev, title, 'stopped')]
+
+    def block(tl, sid):
+        text = '\n'.join(tl)
+        return text[text.index(f'Play session {sid}'):].split('\n\n')[0] if f'Play session {sid}' in text else ''
+
+    chans = {'FOX 2', 'CBS 5'}
+    red5 = m.Redactor()
+    red5.add_word('device', DEV)
+    lines = sorted(viewer(A, DEV, 'FOX 2', H1, PUBIP, 0, 300, hole=(100, 137))
+                   + viewer(B, 'Den TV', 'CBS 5', H2, IP2, 20, 200), key=lambda l: l[:23])
+    tl, summary = m.emby_timeline(lines, b0, chans, red5)
+    a5, b5 = block(tl, A), block(tl, B)
+    ok.append(report("its video requests are counted", '88 video requests' in a5 and ', 0 playlist requests' not in a5))
+    ok.append(report("and no longer called impossible to follow", a5 and 'not in a form' not in '\n'.join(tl)))
+    ok.append(report("its long wait is found", 'no video requested for 39s' in a5 or 'no video requested for 38s' in a5
+                     or 'no video requested for 37s' in a5))
+    ok.append(report("with the piece that played twice", 'played twice' in a5))
+    ok.append(report("and reaches the summary, once", sum('no video requested' in s for s in summary) == 1))
+    ok.append(report("the other viewer keeps its own requests",
+                     '60 video requests' in b5 and 'no video requested' not in b5))
+    ok.append(report("minute rows carry the pieces", '22:01  video  ' in a5 and '22:01  video   0' not in a5))
+    text = '\n'.join(tl + summary)
+    leaked = [v for v in (DEV, PUBIP, IP2, HOST, H1, H2, '0123456789abcdef', ZW, ZJ) if v in text]
+    ok.append(report(f"nothing private from these request lines ({leaked or 'none'})", not leaked))
+
+    # The same person stops and opens the same channel again while Emby still has it open.
+    again = sorted(viewer(A, DEV, 'FOX 2', H1, PUBIP, 0, 60) + viewer(C, DEV, 'FOX 2', H1, PUBIP, 120, 180, piece=40),
+                   key=lambda l: l[:23])
+    tl, summary = m.emby_timeline(again, b0, chans, red5)
+    ok.append(report("a channel opened twice is two sessions, not one with a hole in it",
+                     '20 video requests' in block(tl, A) and '20 video requests' in block(tl, C) and not summary))
+
+    # Two televisions in one home on the same channel cannot be told apart by address.
+    two = sorted(viewer(A, DEV, 'FOX 2', H1, PUBIP, 0, 180) + viewer(C, 'Den TV', 'FOX 2', H1, PUBIP, 30, 180, piece=10),
+                 key=lambda l: l[:23])
+    tl, summary = m.emby_timeline(two, b0, chans, red5)
+    ok.append(report("two players at one address on one channel: said, not guessed",
+                     'counted together' in block(tl, A) and 'counted together' in block(tl, C)))
+
+    # The export's window opened after the player had started: no start line, no master playlist.
+    late = [l for l in sorted(viewer(A, DEV, 'FOX 2', H1, PUBIP, 0, 300, hole=(100, 137)), key=lambda l: l[:23])
+            if l[:19] >= at(60)[:19]]
+    tl, summary = m.emby_timeline(late, b0, chans, red5)
+    ok.append(report("a session already running when the window opens is still followed",
+                     'not in a form' not in block(tl, A) and 'no video requested' in block(tl, A)))
 
     print(f"\n{sum(ok)}/{len(ok)} passed")
     return 0 if all(ok) else 1
