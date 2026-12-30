@@ -15,6 +15,23 @@ see exactly what an update patches before you pull it.
 - The version you are running is shown at the foot of the dashboard (What's new),
   and in the first lines of the log.
 
+## [1.2.1] - 2026-12-29
+
+A clearer troubleshooting export, on the newest Python 3.12 image. Nothing to
+change when you update.
+
+### Fixed
+- The troubleshooting export's playback timeline now follows players on direct
+  play in Emby, such as the Fire TV and Android TV apps. Before, it showed them
+  asking for no video at all, and the summary could say nobody waited 30 seconds
+  for video when someone had.
+- The timeline says when a player ran out of video and played the last part again,
+  and when two players in one home on the same channel can't be told apart.
+
+### Changed
+- Built on the newest Python 3.12 base image (still Python 3.12.16), with current
+  Debian packages.
+
 ## [1.2.0] - 2026-12-22
 
 Tells you when a channel is slow at the provider, looks after recordings, and
